@@ -158,7 +158,7 @@ class FullPageTrajectoryPredictor:
         *,
         force_single_line: bool = False,  # Retained purely for API signature compatibility (unused — always full-image E2E!)
         flow_steps: int | None = None,
-        max_tokens: int = 140,
+        max_tokens: int = 220,
         seed: int = 42,
     ) -> dict[str, Any]:
         _ = force_single_line
@@ -262,10 +262,11 @@ class FullPageTrajectoryPredictor:
 
         printed_cnt = sum(1 for c in all_chars if c["modality"] == "printed")
         hw_cnt = sum(1 for c in all_chars if c["modality"] == "handwritten")
+        sym_cnt = sum(1 for c in all_chars if c["modality"] == "symbol")
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
 
         return {
-            "schema_version": "4.0-zero-box-fullpage",
+            "schema_version": "5.0-realdomain-graphics",
             "backbone": self.model.backbone.backbone_name,
             "width": W,
             "height": H,
@@ -275,6 +276,7 @@ class FullPageTrajectoryPredictor:
             "total_chars": len(all_chars),
             "printed_chars": printed_cnt,
             "handwritten_chars": hw_cnt,
+            "symbol_chars": sym_cnt,
             "total_strokes": len(all_strokes),
             "total_points": sum(len(s["points_px"]) for s in all_strokes),
             "total_duration_ms": res["total_duration_ms"],

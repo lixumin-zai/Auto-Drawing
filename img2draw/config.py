@@ -1,4 +1,6 @@
-"""Central configuration dataclasses for Img2Draw (Pure End-to-End Full-Image, Zero-Box, Zero-Line-Detector)."""
+"""Central configuration dataclasses for Img2Draw V5
+(Real-Business Domain Generalization + Rich Geometry/Function Plots + Markup Symbols; Zero-Box, Zero-Line-Detector).
+"""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -8,7 +10,7 @@ from typing import Literal
 IMG2DRAW_ROOT = Path(__file__).resolve().parent
 PROJECT_ROOT = IMG2DRAW_ROOT.parent
 
-# Special non-text primitive/symbol tokens appended to any VLM tokenizer
+# Special non-text primitive & markup symbol tokens appended to any VLM tokenizer (1 primitive/symbol = 1 token!)
 EXTRA_SPECIAL_TOKENS: list[str] = [
     "<prim:line>",
     "<prim:poly>",
@@ -27,6 +29,25 @@ EXTRA_SPECIAL_TOKENS: list[str] = [
     "<sym:right_angle>",
 ]
 
+# Semantic warm-init phrases for each special token (prevents random cold-start in Qwen3.5!)
+SPECIAL_TOKEN_INIT_HINTS: dict[str, str] = {
+    "<prim:line>": "直线线段",
+    "<prim:poly>": "多边形三角形矩形",
+    "<prim:circle_arc>": "圆弧圆形",
+    "<prim:curve>": "函数曲线抛物线",
+    "<prim:dashed>": "虚线辅助线",
+    "<prim:arrow>": "箭头坐标轴指向",
+    "<prim:free_stroke>": "自由手绘线条",
+    "<sym:check>": "对勾正确批改",
+    "<sym:cross>": "错叉错误批改",
+    "<sym:circle>": "圆圈圈出重点",
+    "<sym:underline>": "下划线横线",
+    "<sym:wavy>": "波浪线重点句",
+    "<sym:brace>": "大括号括弧",
+    "<sym:scribble>": "涂改划掉删除",
+    "<sym:right_angle>": "直角垂直符号",
+}
+
 MODALITY_LABELS: tuple[str, ...] = ("printed", "handwritten", "symbol")
 MODALITY_TO_ID: dict[str, int] = {m: i for i, m in enumerate(MODALITY_LABELS)}
 ID_TO_MODALITY: dict[int, str] = {i: m for i, m in enumerate(MODALITY_LABELS)}
@@ -34,29 +55,23 @@ ID_TO_MODALITY: dict[int, str] = {i: m for i, m in enumerate(MODALITY_LABELS)}
 
 @dataclass
 class Pen3DConfig:
-    """Configuration for Center-Relative Normalized-Progress 3D Continuous Pen-Tip representation:
+    """Center-Relative Normalized-Progress 3D Continuous Pen-Tip representation:
     C_j in R^{M x 4}: [u_x, u_y, z_press_lift, dt_norm] spanning u in [0, 1] with ZERO dead-tail padding!
-
-    Spatial coordinates `(u_x, u_y)` use exact invertible isotropic `arcsinh` scaling relative to character
-    2D center cursor `(cx, cy)`:
-        u_x = arcsinh((x_norm - cx) / arcsinh_tau)
-        x_norm = cx + arcsinh_tau * sinh(u_x)
-    Gives 1:1 isotropic sub-pixel precision on small 24px text AND zero clipping on giant 600px wide-span strokes!
     """
     num_points: int = 128
     air_points_per_gap: int = 3
     air_z_depth: float = -0.80
     pen_down_threshold: float = 0.05
     ligature_threshold: float = -0.05
-    alive_threshold: float = 0.0  # Legacy compat only
+    alive_threshold: float = 0.0
     max_dt_ms: float = 80.0
-    arcsinh_tau: float = 0.055  # ~42px on a 768x768 full-page canvas
+    arcsinh_tau: float = 0.055  # ~49px on 896x896; linear on 14-60px text, clip-free up to 700px wide graphics!
 
 
 @dataclass
 class BackboneConfig:
     """Decoupled VLM skeleton specification — swap `backbone_type` & `model_path` freely."""
-    backbone_type: str = "qwen3_5"  # Registered name: "qwen3_5", "qwen2_5_vl", "qwen3_vl", "qwen_vl_generic"
+    backbone_type: str = "qwen3_5"
     model_path: str = "/mnt/cfs/theta/models/Qwen/Qwen3.5-2B"
     dtype: Literal["bfloat16", "float16", "float32"] = "bfloat16"
     attn_implementation: str = "sdpa"
@@ -69,7 +84,7 @@ class BackboneConfig:
     )
     freeze_vision: bool = True
     freeze_llm_base: bool = True
-    prompt_text: str = "请按阅读顺序逐字输出图中的所有文字（含印刷体与手写体，换行用\\n表示）。"
+    prompt_text: str = "请按阅读顺序逐字输出图中的所有文字、几何/函数图元及标记符号（含印刷体与手写体，换行用\\n表示）。"
 
 
 @dataclass
@@ -84,10 +99,10 @@ class FlowHeadConfig:
     dit_heads: int = 8
     highres_dim: int = 128
     highres_in_channels: int = 3
-    fovea_grid_size: int = 10   # 10x10 = 100 crisp local fovea tokens around (cx, cy)
-    fovea_half_span: float = 0.095  # +/- ~73px on 768x768
-    wide_grid_size: int = 8     # 8x8 = 64 wide/global context tokens (zero clipping on giant/wide-span chars!)
-    wide_half_span: float = 0.44    # +/- ~338px on 768x768 (covers ~88% of full canvas around cursor!)
+    fovea_grid_size: int = 10
+    fovea_half_span: float = 0.095
+    wide_grid_size: int = 8
+    wide_half_span: float = 0.44
     arcsinh_tau: float = 0.055
     num_infer_steps: int = 12
     grid_sample_start_t: float = 0.25
@@ -99,25 +114,25 @@ class ModelConfig:
     backbone: BackboneConfig = field(default_factory=BackboneConfig)
     flow: FlowHeadConfig = field(default_factory=FlowHeadConfig)
     pen3d: Pen3DConfig = field(default_factory=Pen3DConfig)
-    roi_height: int = 768
-    roi_width: int = 768
-    cursor_grid_size: int = 48  # 48x48 = 2,304 2D spatial slots (16px stride on 768x768)
+    roi_height: int = 896
+    roi_width: int = 896
+    cursor_grid_size: int = 56  # 56x56 = 3,136 2D spatial slots (16px stride on 896x896!)
     num_modalities: int = 3
-    cursor_jitter_train: float = 0.010  # ~7.7px jitter on 768x768
+    cursor_jitter_train: float = 0.009
     cursor_pred_mix_prob: float = 0.50
     max_flow_chars_per_batch: int = 160
 
 
 @dataclass
 class TrainConfig:
-    data_dir: str = "data_v4_fullpage"
-    output_dir: str = "checkpoints/qwen35_2b_v4_fullpage"
+    data_dir: str = "data_v5_realdomain"
+    output_dir: str = "checkpoints/qwen35_2b_v5_realdomain"
     batch_size: int = 4
     grad_accum: int = 1
-    phase_a_epochs: int = 2
+    phase_a_epochs: int = 1
     phase_b_epochs: int = 10
-    lr_heads: float = 3.5e-4
-    lr_lora: float = 1.2e-4
+    lr_heads: float = 3.0e-4
+    lr_lora: float = 1.0e-4
     weight_decay: float = 0.01
     warmup_ratio: float = 0.05
     max_grad_norm: float = 1.0

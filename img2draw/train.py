@@ -68,24 +68,30 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Train decoupled Full-Image Zero-Box Img2Draw (VLM + Flow Matching).")
     parser.add_argument("--backbone", type=str, default="qwen3_5", choices=list_backbones())
     parser.add_argument("--model-path", type=str, default="/mnt/cfs/theta/models/Qwen/Qwen3.5-2B")
-    parser.add_argument("--data-dir", type=str, default="img2draw/data_v4_fullpage")
-    parser.add_argument("--output-dir", type=str, default="img2draw/checkpoints/qwen35_2b_v4_fullpage")
+    parser.add_argument("--data-dir", type=str, default="img2draw/data_v5_realdomain")
+    parser.add_argument("--output-dir", type=str, default="img2draw/checkpoints/qwen35_2b_v5_realdomain")
+    parser.add_argument("--init-from", type=str, default="", help="Optional V4/V5 checkpoint dir or .pt for warm-start!")
+    parser.add_argument(
+        "--init-heads-only",
+        action="store_true",
+        help="Warm-start ONLY geometric/flow heads from --init-from while keeping Qwen3.5-2B native weights + fresh LoRA!",
+    )
     parser.add_argument("--auto-generate-data", action="store_true")
-    parser.add_argument("--num-train", type=int, default=24000)
-    parser.add_argument("--num-val", type=int, default=240)
+    parser.add_argument("--num-train", type=int, default=36000)
+    parser.add_argument("--num-val", type=int, default=300)
     parser.add_argument("--num-pages", type=int, default=16)
-    parser.add_argument("--canvas-size", type=int, default=768)
+    parser.add_argument("--canvas-size", type=int, default=896)
     parser.add_argument("--batch-size", type=int, default=4)
     parser.add_argument("--grad-accum", type=int, default=1)
-    parser.add_argument("--phase-a-epochs", type=int, default=2)
+    parser.add_argument("--phase-a-epochs", type=int, default=1)
     parser.add_argument("--phase-b-epochs", type=int, default=10)
-    parser.add_argument("--lr-heads", type=float, default=3.5e-4)
-    parser.add_argument("--lr-lora", type=float, default=1.2e-4)
+    parser.add_argument("--lr-heads", type=float, default=3.0e-4)
+    parser.add_argument("--lr-lora", type=float, default=1.0e-4)
     parser.add_argument("--lora-r", type=int, default=16)
     parser.add_argument("--dit-dim", type=int, default=512)
     parser.add_argument("--dit-depth", type=int, default=8)
     parser.add_argument("--highres-dim", type=int, default=128)
-    parser.add_argument("--cursor-grid", type=int, default=48)
+    parser.add_argument("--cursor-grid", type=int, default=56)
     parser.add_argument("--max-flow-chars", type=int, default=160)
     parser.add_argument("--lambda-cursor", type=float, default=12.0)
     parser.add_argument("--lambda-fm", type=float, default=5.0)
@@ -189,7 +195,19 @@ def main() -> None:
     if is_main:
         print(f"[Train] Initializing Img2DrawModel with backbone={args.backbone} ({args.model_path})...", flush=True)
     raw_model = Img2DrawModel(model_cfg).to(device)
-    # Build optimizer while Phase-B params (heads + LoRA) are active so LoRA joins cleanly in Phase B
+    if args.init_from:
+        init_p = Path(args.init_from)
+        ckpt_f = init_p / "img2draw_ckpt.pt" if init_p.is_dir() else init_p
+        if ckpt_f.is_file():
+            raw_model.load_checkpoint(
+                ckpt_f,
+                map_location=device,
+                load_backbone_adapter=(not args.init_heads_only),
+            )
+            if is_main:
+                mode_str = "HEADS-ONLY (fresh Qwen3.5-2B LoRA + semantic special-token init)" if args.init_heads_only else "FULL (heads + LoRA)"
+                print(f"[Train] Warm-started weights [{mode_str}] cleanly from {ckpt_f}!", flush=True)
+    # Build optimizer while Phase-B params (heads + LoRA + special_token_delta) are active so all join cleanly in Phase B
     raw_model.set_training_phase("phase_b")
     total_params = sum(p.numel() for p in raw_model.parameters())
     trainable_params = sum(p.numel() for p in raw_model.parameters() if p.requires_grad)

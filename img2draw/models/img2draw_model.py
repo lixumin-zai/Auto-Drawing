@@ -274,10 +274,10 @@ class Img2DrawModel(nn.Module):
             delta_positions=delta_positions,
             use_cache=False,
         )
-        logits = bb_out.logits.float()            # (B, Seq, V)
-        hidden = bb_out.last_hidden_state.float() # (B, Seq, D)
+        logits_raw = bb_out.logits                 # Keep bf16; only cast target slice to fp32 (saves ~3GB VRAM!)
+        hidden = bb_out.last_hidden_state.float()  # (B, Seq, D)
         f_highres = self.highres_encoder(img_tensors)  # (B, C_hr, H/2, W/2)
-        spatial_kv_all = self.cursor_head.encode_spatial_grid(f_highres)  # (B, 48*48, 256)
+        spatial_kv_all = self.cursor_head.encode_spatial_grid(f_highres)
 
         # 2. Exact shifted causal LM loss + 2D Center Cursor Cross-Attention across the full page
         lm_losses: list[torch.Tensor] = []
@@ -287,7 +287,7 @@ class Img2DrawModel(nn.Module):
         batch_indices_list: list[torch.Tensor] = []
 
         for b, (p_len, t_len, t_ids) in enumerate(zip(prompt_lens, target_lens, target_ids_list)):
-            pred_logits_b = logits[b, p_len - 1 : p_len + t_len, :]
+            pred_logits_b = logits_raw[b, p_len - 1 : p_len + t_len, :].float()
             gt_next_b = torch.tensor(t_ids + [self.backbone.eos_token_id], dtype=torch.long, device=device)
             lm_losses.append(F.cross_entropy(pred_logits_b, gt_next_b))
 
@@ -450,7 +450,7 @@ class Img2DrawModel(nn.Module):
         self,
         pil_image: Image.Image,
         *,
-        max_tokens: int = 140,
+        max_tokens: int = 240,
         flow_steps: int | None = None,
         seed: int = 42,
     ) -> dict[str, Any]:
@@ -656,7 +656,13 @@ class Img2DrawModel(nn.Module):
         )
         return ckpt_path
 
-    def load_checkpoint(self, ckpt_path: str | Path, map_location: str | torch.device = "cpu") -> dict[str, Any]:
+    def load_checkpoint(
+        self,
+        ckpt_path: str | Path,
+        map_location: str | torch.device = "cpu",
+        *,
+        load_backbone_adapter: bool = True,
+    ) -> dict[str, Any]:
         ckpt = torch.load(ckpt_path, map_location=map_location, weights_only=False)
         heads = ckpt["heads"]
         for name, mod in [
@@ -670,6 +676,6 @@ class Img2DrawModel(nn.Module):
         ]:
             if name in heads:
                 mod.load_state_dict(heads[name], strict=True)
-        if ckpt.get("backbone_adapter"):
+        if load_backbone_adapter and ckpt.get("backbone_adapter"):
             self.backbone.load_adapter_state_dict(ckpt["backbone_adapter"])
         return ckpt.get("extra_meta", {})

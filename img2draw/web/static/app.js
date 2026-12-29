@@ -80,7 +80,7 @@ function drawScene() {
     for (const c of res.chars) {
       if (filterMode !== "all" && c.modality !== filterMode) continue;
       const isHover = c.char_index === state.hoverCharIdx;
-      const baseCol = c.modality === "printed" ? "#0284c7" : "#ea580c";
+      const baseCol = c.modality === "printed" ? "#0284c7" : (c.modality === "symbol" ? "#10b981" : "#ea580c");
       if (c.center_px) {
         const [cx, cy] = c.center_px;
         ctx.fillStyle = isHover ? "#facc15" : baseCol;
@@ -141,7 +141,7 @@ function drawScene() {
     }
 
     const isHover = st.char_index === state.hoverCharIdx;
-    let strokeCol = st.source_type === "printed" ? "#0284c7" : "#ea580c";
+    let strokeCol = st.source_type === "printed" ? "#0284c7" : (st.source_type === "symbol" ? "#059669" : "#ea580c");
     if (colorMode === "time") {
       strokeCol = timeGradientColor(idx / Math.max(1, strokes.length - 1));
     } else if (colorMode === "ink") {
@@ -252,7 +252,7 @@ function applyPredictionResult(data) {
   $("sourceTag").textContent = `来源: ${data.source_label || "-"} · ${data.width}×${data.height}px`;
   $("mInferMs").textContent = `${data.inference_ms} ms`;
   $("mPixelIou").textContent = `${(data.alignment_metrics.pixel_iou * 100).toFixed(1)}%`;
-  $("mModSplit").textContent = `${data.printed_chars} 印 / ${data.handwritten_chars} 手`;
+  $("mModSplit").textContent = `${data.printed_chars} 印 / ${data.handwritten_chars} 手 / ${data.symbol_chars || 0} 图`;
   $("mStrokes").textContent = `${data.total_strokes} 笔 / ${data.total_points} 点`;
   $("predTextBox").textContent = data.full_text || "(未检测到文字)";
   if (data.gt_text) {
@@ -267,8 +267,8 @@ function applyPredictionResult(data) {
   tbody.innerHTML = "";
   (data.chars || []).forEach((c) => {
     const tr = document.createElement("tr");
-    const modCls = c.modality === "printed" ? "badge-printed" : "badge-hw";
-    const modTxt = c.modality === "printed" ? "印刷" : "手写";
+    const modCls = c.modality === "printed" ? "badge-printed" : (c.modality === "symbol" ? "badge-sym" : "badge-hw");
+    const modTxt = c.modality === "printed" ? "印刷" : (c.modality === "symbol" ? "图/标" : "手写");
     tr.innerHTML = `
       <td>${c.char_index + 1}</td>
       <td><b>${c.char}</b></td>

@@ -20,7 +20,7 @@ class Img2DrawFullImageDataset(Dataset):
     - `ink_mask`: `(H, W)` float32 union foreground ink alpha in `[0, 1]`
     """
 
-    def __init__(self, data_dir: str | Path, split: str = "train", max_tokens: int = 128) -> None:
+    def __init__(self, data_dir: str | Path, split: str = "train", max_tokens: int = 220) -> None:
         self.data_dir = Path(data_dir)
         self.split = split
         self.max_tokens = max_tokens

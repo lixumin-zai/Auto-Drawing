@@ -111,16 +111,17 @@ def evaluate_model_on_val(
 
 def render_comparison_image(orig: Image.Image, result: dict[str, Any]) -> Image.Image:
     """Create a 2-panel side-by-side QA image:
-    Left: Original image + 2D character center cursor dots (cyan=printed, orange=handwritten; ZERO boxes!)
-    Right: Predicted full-image writing trajectories (printed=cyan, handwritten=orange).
+    Left: Original image + 2D center cursor dots (cyan=printed, orange=handwritten, emerald=geometry/function/markup)
+    Right: Predicted full-image writing trajectories (cyan=printed, orange=handwritten, emerald=geometry/function/markup).
     """
     W, H = orig.size
     left = orig.convert("RGB").copy()
     dl = ImageDraw.Draw(left)
     for c in result.get("chars", []):
-        col = (14, 165, 233) if c["modality"] == "printed" else (249, 115, 22)
+        m = c["modality"]
+        col = (14, 165, 233) if m == "printed" else ((16, 185, 129) if m == "symbol" else (249, 115, 22))
         cx, cy = c.get("center_px", [0, 0])
-        r = 3.5
+        r = 4.0 if m == "symbol" else 3.2
         dl.ellipse([cx - r, cy - r, cx + r, cy + r], fill=col, outline=(255, 255, 255), width=1)
 
     right = Image.new("RGB", (W, H), (250, 250, 248))
@@ -129,7 +130,8 @@ def render_comparison_image(orig: Image.Image, result: dict[str, Any]) -> Image.
         pts = [(p[0], p[1]) for p in st.get("points_px", [])]
         if len(pts) < 2:
             continue
-        col = (2, 132, 199) if st.get("source_type") == "printed" else (234, 88, 12)
+        src = st.get("source_type")
+        col = (2, 132, 199) if src == "printed" else ((5, 150, 105) if src == "symbol" else (234, 88, 12))
         dr.line(pts, fill=col, width=max(2, int(round(st.get("base_width_px", 2.0)))))
 
     out = Image.new("RGB", (W * 2 + 12, H), (24, 27, 36))

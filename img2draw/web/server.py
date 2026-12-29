@@ -129,21 +129,32 @@ def create_app(
 
     @app.get("/api/samples")
     def api_samples() -> dict[str, Any]:
+        kind_labels = {
+            "real_exam_question": "真实考卷+批注",
+            "diagram_math_problem": "几何/函数图题",
+            "notebook_handwriting": "横格手写作业本",
+            "textbook_table_blank": "教材表格填空",
+            "digital_screenshot": "App/平板截图",
+            "custom": "标准混合整页",
+        }
         pages: list[dict[str, Any]] = []
         fp_dir = data_dir / "full_pages"
         if fp_dir.is_dir():
-            for img_p in sorted(fp_dir.glob("page_*.png"))[:12]:
+            for img_p in sorted(fp_dir.glob("page_*.png"))[:16]:
                 gt_p = img_p.with_name(img_p.stem + "_gt.json")
                 gt_txt = ""
+                pg_kind = "custom"
                 if gt_p.is_file():
                     try:
-                        gt_txt = json.loads(gt_p.read_text(encoding="utf-8")).get("text", "")
+                        gt_obj = json.loads(gt_p.read_text(encoding="utf-8"))
+                        gt_txt = gt_obj.get("text", "")
+                        pg_kind = gt_obj.get("kind", "custom")
                     except Exception:
                         pass
                 pages.append({
                     "id": img_p.stem,
                     "kind": "page",
-                    "label": f"整页混合试卷 · {img_p.stem}",
+                    "label": f"{kind_labels.get(pg_kind, '整页混合')} · {img_p.stem}",
                     "text_preview": gt_txt.replace("\n", " | ")[:64],
                     "image_url": f"/api/sample-image/page/{img_p.stem}",
                 })
@@ -153,15 +164,20 @@ def create_app(
         if val_manifest.is_file():
             with val_manifest.open("r", encoding="utf-8") as f:
                 for idx, line in enumerate(f):
-                    if idx >= 18:
+                    if idx >= 20:
                         break
                     rec = json.loads(line)
                     mods = set(rec.get("modalities", []))
-                    tag = "印刷+手写" if len(mods) > 1 else ("纯印刷" if "printed" in mods else "纯手写")
+                    if "symbol" in mods:
+                        tag = "图文+图形/标注"
+                    elif len(mods) > 1:
+                        tag = "印刷+手写"
+                    else:
+                        tag = "纯印刷" if "printed" in mods else "纯手写"
                     val_lines.append({
                         "id": rec["id"],
                         "kind": "val",
-                        "label": f"[{tag}] {rec['text'][:20]}",
+                        "label": f"[{tag}] {rec['text'].replace(chr(10), ' ')[:20]}",
                         "text_preview": rec["text"],
                         "image_url": f"/api/sample-image/val/{rec['id']}",
                     })

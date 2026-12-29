@@ -86,9 +86,10 @@
         </div>
         <div class="tool-group">
           <select id="filterMode" class="select-sm">
-            <option value="all">显示全部 (印刷+手写)</option>
+            <option value="all">显示全部 (印+手+图/标)</option>
             <option value="printed">仅显示印刷体轨迹</option>
             <option value="handwritten">仅显示手写体轨迹</option>
+            <option value="symbol">仅显示几何/函数/标记符号</option>
           </select>
           <select id="colorMode" class="select-sm">
             <option value="modality">按印刷/手写配色</option>
@@ -120,10 +121,11 @@
       </div>
 
       <div class="legend-strip">
-        <span><i class="dot dot-printed"></i> 印刷体轨迹 (Printed)</span>
-        <span><i class="dot dot-hw"></i> 手写体轨迹 (Handwritten)</span>
+        <span><i class="dot dot-printed"></i> 印刷体 (Printed)</span>
+        <span><i class="dot dot-hw"></i> 手写体 (Handwritten)</span>
+        <span><i class="dot dot-sym"></i> 几何/函数/标记 (Symbol)</span>
         <span><i class="dot dot-start"></i> 落笔起点</span>
-        <span><i class="dot dot-travel"></i> 提笔空中移动</span>
+        <span><i class="dot dot-travel"></i> 提笔虚线</span>
         <span class="spacer"></span>
         <span id="sourceTag" class="muted">等待推理...</span>
       </div>
