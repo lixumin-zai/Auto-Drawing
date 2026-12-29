@@ -1,13 +1,74 @@
 """PyTorch Dataset & Collator for Pure End-to-End Full-Image Zero-Box Img2Draw training."""
 from __future__ import annotations
 
+from collections import defaultdict
 import json
 from pathlib import Path
-from typing import Any
+import random
+from typing import Any, Iterator
 import numpy as np
 from PIL import Image
 import torch
-from torch.utils.data import Dataset
+from torch.utils.data import Dataset, Sampler
+
+
+class BucketedDistributedBatchSampler(Sampler[list[int]]):
+    """Aspect-Ratio / Resolution-Bucketed BatchSampler (supports both single-GPU and Multi-GPU DDP!).
+
+    Groups samples with identical `(width, height)` into each mini-batch so images of arbitrary
+    resolutions (`1024x384`, `1120x512`, `1152x640`, `1024x768`, `768x1024`, `640x1024`, `1024x1024`...)
+    train together at 100% GPU Tensor Core speed with ZERO letterbox padding waste!
+    """
+
+    def __init__(
+        self,
+        dataset: "Img2DrawFullImageDataset",
+        batch_size: int,
+        *,
+        num_replicas: int = 1,
+        rank: int = 0,
+        shuffle: bool = True,
+        seed: int = 42,
+        drop_last: bool = True,
+    ) -> None:
+        self.batch_size = int(batch_size)
+        self.num_replicas = max(1, int(num_replicas))
+        self.rank = int(rank)
+        self.shuffle = bool(shuffle)
+        self.seed = int(seed)
+        self.drop_last = bool(drop_last)
+        self.epoch = 0
+
+        self.buckets: dict[tuple[int, int], list[int]] = defaultdict(list)
+        for idx, rec in enumerate(dataset.records):
+            key = (int(rec.get("width", 1024)), int(rec.get("height", 1024)))
+            self.buckets[key].append(idx)
+
+        # Pre-compute lockstep super-batch count so ALL DDP ranks run identical (W, H) at every step (ZERO straggler wait!)
+        step_size = self.batch_size * self.num_replicas
+        self.num_batches_per_rank = sum(len(idxs) // step_size for idxs in self.buckets.values())
+
+    def set_epoch(self, epoch: int) -> None:
+        self.epoch = int(epoch)
+
+    def __len__(self) -> int:
+        return self.num_batches_per_rank
+
+    def __iter__(self) -> Iterator[list[int]]:
+        rng = random.Random(self.seed + self.epoch * 9973)
+        step_size = self.batch_size * self.num_replicas
+        super_batches: list[list[int]] = []
+        for _key, idxs in sorted(self.buckets.items()):
+            pool = list(idxs)
+            if self.shuffle:
+                rng.shuffle(pool)
+            n_full = (len(pool) // step_size) * step_size
+            for start in range(0, n_full, step_size):
+                super_batches.append(pool[start : start + step_size])
+        if self.shuffle:
+            rng.shuffle(super_batches)
+        off = self.rank * self.batch_size
+        return iter([sb[off : off + self.batch_size] for sb in super_batches])
 
 
 class Img2DrawFullImageDataset(Dataset):
@@ -20,7 +81,7 @@ class Img2DrawFullImageDataset(Dataset):
     - `ink_mask`: `(H, W)` float32 union foreground ink alpha in `[0, 1]`
     """
 
-    def __init__(self, data_dir: str | Path, split: str = "train", max_tokens: int = 220) -> None:
+    def __init__(self, data_dir: str | Path, split: str = "train", max_tokens: int = 320) -> None:
         self.data_dir = Path(data_dir)
         self.split = split
         self.max_tokens = max_tokens

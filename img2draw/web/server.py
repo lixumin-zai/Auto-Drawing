@@ -130,11 +130,13 @@ def create_app(
     @app.get("/api/samples")
     def api_samples() -> dict[str, Any]:
         kind_labels = {
-            "real_exam_question": "真实考卷+批注",
+            "real_exam_question": "真实考卷+2D公式",
             "diagram_math_problem": "几何/函数图题",
+            "english_and_bilingual": "英文/双语试卷",
             "notebook_handwriting": "横格手写作业本",
             "textbook_table_blank": "教材表格填空",
-            "digital_screenshot": "App/平板截图",
+            "digital_screenshot": "App/手机PDF截图",
+            "cluttered_small_multi_q": "远拍小字多题+杂物",
             "custom": "标准混合整页",
         }
         pages: list[dict[str, Any]] = []

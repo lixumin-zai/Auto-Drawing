@@ -56,6 +56,7 @@ def evaluate_model_on_val(
 
     for i in range(n):
         item = val_ds[i]
+        W, H = item["pil_image"].size
         pred = model.predict_image(item["pil_image"], flow_steps=steps, seed=100 + i)
         gt_text = item["text"]
         pr_text = pred["text"]
@@ -152,6 +153,10 @@ def load_model_from_checkpoint(ckpt_dir: str | Path, device: str = "cuda:0") -> 
         roi_height=mc["roi_height"],
         roi_width=mc["roi_width"],
         cursor_grid_size=mc.get("cursor_grid_size", 48),
+        dynamic_resolution=mc.get("dynamic_resolution", False),
+        dynamic_min_pixels=mc.get("dynamic_min_pixels", 384 * 512),
+        dynamic_max_pixels=mc.get("dynamic_max_pixels", 1024 * 1024),
+        dynamic_align=mc.get("dynamic_align", 32),
         num_modalities=mc["num_modalities"],
         cursor_jitter_train=mc.get("cursor_jitter_train", 0.010),
         cursor_pred_mix_prob=mc.get("cursor_pred_mix_prob", 0.50),

@@ -76,58 +76,137 @@ def apply_desk_or_ui_border(
     *,
     mode: str = "photo",
 ) -> np.ndarray:
-    """Paint realistic surrounding wooden desk / dark shadow margin (photo mode) or App UI chrome (screenshot mode)
-    strictly in outer border strips without touching active text regions!
+    """Paint realistic surrounding wooden desk / patterned fabric / stationery silhouettes (photo mode)
+    or Mobile Dark PDF / App UI chrome (screenshot / mobile_pdf mode) strictly in outer margin strips!
     """
     H, W, _ = canvas_f32.shape
     out = canvas_f32.copy()
-    if mode == "screenshot":
-        # Occasional iOS/Android bottom home bar + top-right close button `×` (matching 10512.jpeg!)
+
+    if mode == "mobile_pdf":
+        # Authentic smartphone dark PDF / exam viewer chrome (matching 155162.png!)
         im = Image.fromarray(np.clip(out, 0, 255).astype(np.uint8), mode="RGB")
         dr = ImageDraw.Draw(im)
-        if rng.random() < 0.7:
+        top_bar_h = int(H * rng.uniform(0.08, 0.15))
+        bot_bar_h = int(H * rng.uniform(0.04, 0.09))
+        bar_col = rng.choice([(14, 16, 20), (24, 26, 32), (32, 34, 40)])
+        dr.rectangle([0, 0, W, top_bar_h], fill=bar_col)
+        dr.rectangle([0, H - bot_bar_h, W, H], fill=bar_col)
+        # Subtle gray toolbar pill buttons & battery/signal icons (non-text visual clutter)
+        dr.rounded_rectangle([W - 76, top_bar_h - 30, W - 16, top_bar_h - 8], radius=6, fill=(48, 52, 60))
+        dr.ellipse([18, top_bar_h - 26, 36, top_bar_h - 8], outline=(160, 166, 176), width=2)
+        dr.rounded_rectangle([int(W * 0.36), H - 14, int(W * 0.64), H - 8], radius=3, fill=(130, 136, 148))
+        return np.asarray(im, dtype=np.float32)
+
+    if mode == "screenshot":
+        # iOS/Android app chrome: bottom home bar + close button + optional side bezels + page pill (matching 10512.jpeg!)
+        im = Image.fromarray(np.clip(out, 0, 255).astype(np.uint8), mode="RGB")
+        dr = ImageDraw.Draw(im)
+        if rng.random() < 0.72:
             bx1, bx2 = int(W * 0.36), int(W * 0.64)
             by = H - 10
             dr.rounded_rectangle([bx1, by - 3, bx2, by + 3], radius=3, fill=(30, 34, 42))
+        if rng.random() < 0.55:
+            # Gray page counter pill at bottom center (like `2/2` pill in 10512.jpeg)
+            px1, px2 = int(W * 0.45), int(W * 0.55)
+            dr.rounded_rectangle([px1, H - 38, px2, H - 18], radius=9, fill=(192, 196, 204))
         if rng.random() < 0.65:
             cx, cy, r = W - 26, 26, 13
             dr.ellipse([cx - r, cy - r, cx + r, cy + r], outline=(100, 108, 120), width=2)
             dr.line([(cx - 5, cy - 5), (cx + 5, cy + 5)], fill=(100, 108, 120), width=2)
             dr.line([(cx + 5, cy - 5), (cx - 5, cy + 5)], fill=(100, 108, 120), width=2)
         if rng.random() < 0.45:
-            # Dark vertical side bezels (like landscape phone screenshot 10512.jpeg)
-            bw = rng.randint(10, 28)
+            bw = rng.randint(10, 30)
             dr.rectangle([0, 0, bw, H], fill=(18, 20, 26))
             dr.rectangle([W - bw, 0, W, H], fill=(18, 20, 26))
         return np.asarray(im, dtype=np.float32)
 
-    # Photo mode: occasional desk wood / dark background strip on 1-2 outer edges
-    if rng.random() < 0.55:
+    # Photo mode: realistic wooden desk, pink/gray bedsheet fabric, dark table, or notebook binding + stationery clutter!
+    if rng.random() < 0.68:
         desk_colors = [
             (118, 86, 58),   # warm wooden desk
             (84, 64, 48),    # dark walnut table
             (142, 134, 124), # gray desk mat
-            (46, 48, 54),    # dark tabletop
+            (46, 48, 54),    # dark tabletop / laptop bezel
+            (196, 168, 166), # pinkish bedsheet / cloth (like 151958.png!)
+            (172, 152, 132), # beige desk
         ]
         dc = np.array(rng.choice(desk_colors), dtype=np.float32)
-        edge = rng.choice(["right", "left", "bottom", "top", "top_bottom"])
-        strip = rng.randint(12, 34)
-        # Add subtle wood grain streaks
+        edge = rng.choice(["right", "left", "bottom", "top", "top_bottom", "left_right", "top_right"])
+        strip_x = int(W * rng.uniform(0.025, 0.085))
+        strip_y = int(H * rng.uniform(0.025, 0.095))
         yy, xx = np.mgrid[0:H, 0:W].astype(np.float32)
-        wood = (np.sin(yy * 0.12 + np.sin(xx * 0.02) * 2.0) * 8.0)[..., None]
-        desk_tex = np.clip(dc[None, None, :] + wood, 10, 240)
-        if edge in ("right",):
-            out[:, W - strip :] = desk_tex[:, W - strip :]
-        elif edge in ("left",):
-            out[:, :strip] = desk_tex[:, :strip]
-        elif edge in ("bottom",):
-            out[H - strip :, :] = desk_tex[H - strip :, :]
-        elif edge in ("top",):
-            out[:strip, :] = desk_tex[:strip, :]
-        else:
-            out[:strip, :] = desk_tex[:strip, :]
-            out[H - strip :, :] = desk_tex[H - strip :, :]
+        tex = (np.sin(yy * 0.14 + np.sin(xx * 0.025) * 2.2) * 9.0 + np.cos(xx * 0.18) * 4.0)[..., None]
+        desk_tex = np.clip(dc[None, None, :] + tex, 10, 240)
+        if edge in ("right", "left_right", "top_right"):
+            out[:, W - strip_x :] = desk_tex[:, W - strip_x :]
+        if edge in ("left", "left_right"):
+            out[:, :strip_x] = desk_tex[:, :strip_x]
+        if edge in ("bottom", "top_bottom"):
+            out[H - strip_y :, :] = desk_tex[H - strip_y :, :]
+        if edge in ("top", "top_bottom", "top_right"):
+            out[:strip_y, :] = desk_tex[:strip_y, :]
+
+        # 30% chance: draw non-text blurred stationery silhouette (pen barrel / eraser block / notebook binder rings)
+        # strictly inside the top/bottom desk band so the model learns NEVER to lock its cursor onto stationery!
+        if edge in ("top", "top_bottom", "top_right") and strip_y >= 28 and rng.random() < 0.45:
+            im = Image.fromarray(np.clip(out, 0, 255).astype(np.uint8), mode="RGB")
+            dr = ImageDraw.Draw(im)
+            # Pen barrel silhouette across top margin
+            py = int(strip_y * 0.48)
+            px0 = int(W * rng.uniform(0.08, 0.35))
+            px1 = min(W - 20, px0 + int(W * rng.uniform(0.25, 0.50)))
+            pen_c = rng.choice([(45, 52, 68), (185, 192, 202), (38, 78, 148), (168, 42, 46)])
+            dr.rounded_rectangle([px0, max(2, py - 8), px1, min(strip_y - 2, py + 8)], radius=6, fill=pen_c)
+            # Eraser sleeve block nearby
+            if rng.random() < 0.6:
+                ex0 = int(W * rng.uniform(0.55, 0.78))
+                dr.rounded_rectangle([ex0, 4, min(W - 8, ex0 + 64), min(strip_y - 2, 34)], radius=4, fill=(215, 208, 192), outline=(90, 82, 74), width=2)
+            out = np.asarray(im, dtype=np.float32)
+
     return out
+
+
+def letterbox_embed_into_square(
+    rgb_u8: np.ndarray,
+    ink_mask_u8: np.ndarray,
+    canvas_size: int,
+    pad_rgb: tuple[int, int, int],
+    rng: random.Random,
+) -> tuple[np.ndarray, np.ndarray, dict[str, float]]:
+    """Embed ANY arbitrary aspect-ratio page `(H_sub, W_sub)` into `(canvas_size, canvas_size)` using the
+    EXACT SAME aspect-preserving letterbox transform as `pad_image_to_canvas` in `predictor.py`!
+    Guarantees 100% train-test geometry parity for wide screenshots, 3:4 smartphone photos, and 4:3 pages!
+    """
+    H, W = rgb_u8.shape[:2]
+    if W == canvas_size and H == canvas_size:
+        return rgb_u8, ink_mask_u8, {"sx": 1.0, "sy": 1.0, "ox": 0.0, "oy": 0.0}
+
+    scale = min(canvas_size / max(1.0, float(W)), canvas_size / max(1.0, float(H)))
+    nw = max(16, min(canvas_size, int(round(W * scale))))
+    nh = max(16, min(canvas_size, int(round(H * scale))))
+
+    im_rgb = Image.fromarray(rgb_u8, mode="RGB").resize((nw, nh), Image.Resampling.LANCZOS)
+    im_msk = Image.fromarray(ink_mask_u8, mode="L").resize((nw, nh), Image.Resampling.BILINEAR)
+
+    # Center exactly like predictor.py (with occasional gentle jitter for extra robustness)
+    ox = (canvas_size - nw) // 2
+    oy = (canvas_size - nh) // 2
+    if rng.random() < 0.25:
+        jx = max(0, (canvas_size - nw) // 4)
+        jy = max(0, (canvas_size - nh) // 4)
+        ox = int(np.clip(ox + rng.randint(-jx, jx), 0, canvas_size - nw))
+        oy = int(np.clip(oy + rng.randint(-jy, jy), 0, canvas_size - nh))
+
+    sq_rgb = Image.new("RGB", (canvas_size, canvas_size), pad_rgb)
+    sq_rgb.paste(im_rgb, (ox, oy))
+    sq_msk = Image.new("L", (canvas_size, canvas_size), 0)
+    sq_msk.paste(im_msk, (ox, oy))
+
+    return (
+        np.asarray(sq_rgb, dtype=np.uint8),
+        np.asarray(sq_msk, dtype=np.uint8),
+        {"sx": nw / float(W), "sy": nh / float(H), "ox": float(ox), "oy": float(oy)},
+    )
 
 
 class Invertible3DPhotoWarp:
@@ -277,11 +356,16 @@ def apply_camera_optics(
         illum = 1.0 - darkness * shadow_mask
         arr *= illum[..., None]
 
-    # 2. Global exposure & warm/cool white-balance shift (real classify/imgs Luma p10=132, p50=162, p90=185!)
+    # 2. Global exposure, contrast washout (like dim gray 136528.png / 4803.png!), & warm/cool white-balance shift
     if not is_dark_bg:
-        exp_scale = rng.uniform(0.68, 1.02)
-        wb = np.array([rng.uniform(0.93, 1.07), rng.uniform(0.95, 1.03), rng.uniform(0.86, 1.06)], dtype=np.float32)
+        exp_scale = rng.uniform(0.64, 1.04)
+        wb = np.array([rng.uniform(0.92, 1.08), rng.uniform(0.95, 1.03), rng.uniform(0.85, 1.07)], dtype=np.float32)
         arr = np.clip(arr * exp_scale * wb[None, None, :], 0.0, 255.0)
+        # 25% low-contrast camera haze / faded print (crucial for 136528.png & 4803.png!)
+        if rng.random() < 0.25:
+            mean_v = float(arr.mean())
+            contrast = rng.uniform(0.58, 0.84)
+            arr = np.clip((arr - mean_v) * contrast + mean_v, 0.0, 255.0)
 
     # 3. Book-spine dark crease shadow (vertical or horizontal soft dark band)
     if not is_dark_bg and rng.random() < 0.38:

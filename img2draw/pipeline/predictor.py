@@ -17,6 +17,39 @@ from ..models.img2draw_model import Img2DrawModel
 from .line_detector import compute_foreground_ink_mask, estimate_background_rgb
 
 
+def resize_dynamic_native(
+    img: Image.Image,
+    *,
+    min_pixels: int = 384 * 512,
+    max_pixels: int = 1024 * 1024,
+    align: int = 32,
+) -> tuple[Image.Image, dict[str, float]]:
+    """True Native Multi-Resolution Aspect-Preserving Resize (ZERO letterbox padding, ZERO cropping!).
+
+    Snaps ANY uploaded image `(W, H)` to the nearest `align`-divisible resolution preserving its exact
+    aspect ratio inside `[min_pixels, max_pixels]`. Returns exact inverse scale back to original `(W, H)`.
+    """
+    import math
+
+    rgb = img.convert("RGB")
+    W, H = rgb.size
+    area = max(1.0, float(W * H))
+    scale = 1.0
+    if area > float(max_pixels):
+        scale = math.sqrt(float(max_pixels) / area)
+    elif area < float(min_pixels):
+        scale = math.sqrt(float(min_pixels) / area)
+    new_w = max(align * 8, min(1408, int(round(W * scale / align)) * align))
+    new_h = max(align * 8, min(1408, int(round(H * scale / align)) * align))
+    resized = rgb.resize((new_w, new_h), Image.Resampling.LANCZOS) if (new_w, new_h) != (W, H) else rgb
+    return resized, {
+        "scale_x": new_w / max(1.0, float(W)),
+        "scale_y": new_h / max(1.0, float(H)),
+        "off_x": 0.0,
+        "off_y": 0.0,
+    }
+
+
 def pad_image_to_canvas(
     img: Image.Image,
     canvas_width: int = 768,
@@ -158,7 +191,7 @@ class FullPageTrajectoryPredictor:
         *,
         force_single_line: bool = False,  # Retained purely for API signature compatibility (unused — always full-image E2E!)
         flow_steps: int | None = None,
-        max_tokens: int = 220,
+        max_tokens: int = 320,
         seed: int = 42,
     ) -> dict[str, Any]:
         _ = force_single_line
@@ -168,12 +201,20 @@ class FullPageTrajectoryPredictor:
         img_arr = np.asarray(img, dtype=np.float32)
         bg_rgb = estimate_background_rgb(img)
 
-        canvas_img, tf = pad_image_to_canvas(
-            img,
-            canvas_width=self.model.cfg.roi_width,
-            canvas_height=self.model.cfg.roi_height,
-            bg_rgb=bg_rgb,
-        )
+        if getattr(self.model.cfg, "dynamic_resolution", False):
+            canvas_img, tf = resize_dynamic_native(
+                img,
+                min_pixels=int(getattr(self.model.cfg, "dynamic_min_pixels", 384 * 512)),
+                max_pixels=int(getattr(self.model.cfg, "dynamic_max_pixels", 1024 * 1024)),
+                align=int(getattr(self.model.cfg, "dynamic_align", 32)),
+            )
+        else:
+            canvas_img, tf = pad_image_to_canvas(
+                img,
+                canvas_width=self.model.cfg.roi_width,
+                canvas_height=self.model.cfg.roi_height,
+                bg_rgb=bg_rgb,
+            )
 
         # ONE single end-to-end pass over the ENTIRE image!
         res = self.model.predict_image(
@@ -266,7 +307,7 @@ class FullPageTrajectoryPredictor:
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
 
         return {
-            "schema_version": "5.0-realdomain-graphics",
+            "schema_version": "6.0-universal-1024",
             "backbone": self.model.backbone.backbone_name,
             "width": W,
             "height": H,

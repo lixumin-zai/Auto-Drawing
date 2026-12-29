@@ -72,23 +72,39 @@ FONT_DIR = IMG2DRAW_ROOT / "assets" / "fonts"
 
 
 def discover_printed_fonts() -> dict[str, Path]:
-    """Discover available bundled + system printed fonts (CJK Songti/Heiti/Kaiti + Latin)."""
+    """Discover available bundled + system + geo-rec K-12 printed fonts (8 CJK + 10+ English/Math fonts!)."""
     fonts: dict[str, Path] = {}
+    geo_font_dir = Path("/mnt/cfs/theta/workers/lixumin/datasets/geo-rec/font")
     preferred = [
         ("songti", FONT_DIR / "songti_regular.ttf"),
         ("heiti", FONT_DIR / "heiti_regular.otf"),
         ("fz_shaoer", FONT_DIR / "fz_shaoer.ttf"),
-        ("arial", FONT_DIR / "arial.ttf"),
-        # Ubuntu / Linux system CJK fonts (Noto CJK, Arphic Songti/Kaiti, WQY Heiti)
+        # Ubuntu / Linux system CJK fonts (Arphic Songti/Kaiti, WQY Heiti)
         ("songti", Path("/usr/share/fonts/truetype/arphic/uming.ttc")),
         ("kaiti", Path("/usr/share/fonts/truetype/arphic/ukai.ttc")),
         ("heiti", Path("/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc")),
         ("noto_cjk", Path("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc")),
         ("noto_serif", Path("/usr/share/fonts/opentype/noto/NotoSerifCJK-Regular.ttc")),
+        # Real K-12 textbook / Gaotu handout / App CJK fonts on GPU host
+        ("noto_sc", geo_font_dir / "NotoSansSC-Regular.otf"),
+        ("stheiti", geo_font_dir / "STHeiti Medium.ttc"),
+        ("bangkai", geo_font_dir / "SanJiBangKaiJianTi-2.ttf"),
+        ("keaiti", geo_font_dir / "AaCaiYuanGunGunKeAiTi-2.ttf"),
+        ("bashumo", geo_font_dir / "YeZiGongChangBaShuMoJi-2.ttf"),
+        # Real English / Math exam printed fonts
+        ("times", geo_font_dir / "Times New Roman.ttf"),
+        ("times_bold", geo_font_dir / "Times New Roman Bold.ttf"),
+        ("arial", geo_font_dir / "Arial.ttf"),
+        ("arial_bold", geo_font_dir / "Arial Bold.ttf"),
+        ("georgia", geo_font_dir / "Georgia.ttf"),
+        ("helvetica", geo_font_dir / "Helvetica.ttc"),
+        ("courier", geo_font_dir / "Courier New.ttf"),
+        ("dejavu_serif", Path("/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf")),
+        ("dejavu", Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf")),
         # macOS system fallbacks
         ("songti", Path("/System/Library/Fonts/Supplemental/Songti.ttc")),
         ("heiti", Path("/System/Library/Fonts/STHeiti Light.ttc")),
-        ("dejavu", Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf")),
+        ("arial", FONT_DIR / "arial.ttf"),
     ]
     for name, path in preferred:
         if name not in fonts and path.is_file() and path.stat().st_size > 100_000:
@@ -124,8 +140,24 @@ class PrintedStrokeCompiler:
         self._aligned_cache: dict[tuple[str, str], list[dict[str, Any]]] = {}
 
     def get_cjk_font_names(self) -> list[str]:
-        cjk = [k for k in ("songti", "heiti", "kaiti", "fz_shaoer", "noto_cjk", "noto_serif") if k in self.fonts]
+        cjk = [
+            k for k in (
+                "songti", "heiti", "kaiti", "noto_sc", "stheiti",
+                "bangkai", "keaiti", "bashumo", "fz_shaoer", "noto_cjk", "noto_serif",
+            )
+            if k in self.fonts
+        ]
         return cjk or list(self.fonts.keys())
+
+    def get_english_font_names(self) -> list[str]:
+        en = [
+            k for k in (
+                "times", "times_bold", "arial", "arial_bold", "georgia",
+                "helvetica", "courier", "dejavu_serif", "dejavu", "noto_sc", "songti",
+            )
+            if k in self.fonts
+        ]
+        return en or self.get_cjk_font_names()
 
     def _get_pil_font(self, font_name: str, size: int) -> ImageFont.FreeTypeFont:
         if font_name not in self.fonts:

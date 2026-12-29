@@ -115,21 +115,29 @@ class CenterCursorCrossAttn(nn.Module):
         grid_xy = torch.stack([gx, gy], dim=-1).reshape(grid_size * grid_size, 2)  # (G*G, 2)
         self.register_buffer("grid_xy", grid_xy, persistent=False)
 
-    def encode_spatial_grid(self, f_highres: torch.Tensor) -> torch.Tensor:
-        """Pool `(B, C, Hf, Wf)` into `(B, G*G, attn_dim)` 2D spatial KV tokens covering the full page."""
-        B, C, _Hf, _Wf = f_highres.shape
-        G = self.grid_size
-        pooled = F.adaptive_avg_pool2d(f_highres.float(), (G, G))           # (B, C, G, G)
-        feats = pooled.flatten(2).transpose(1, 2)                           # (B, G*G, C)
-        xy = self.grid_xy.unsqueeze(0).expand(B, -1, -1).to(device=f_highres.device)  # (B, G*G, 2)
-        xy_f = _fourier_encode(xy, num_freqs=self.num_freqs)                # (B, G*G, 24)
-        return self.spatial_proj(torch.cat([feats, xy, xy_f], dim=-1))      # (B, G*G, attn_dim)
+    def encode_spatial_grid(self, f_highres: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Pool `(B, C, Hf, Wf)` of ANY aspect ratio into exact 16px-stride `(gh, gw)` 2D spatial KV tokens!
+        Returns `(spatial_kv (B, gh*gw, attn_dim), grid_xy (gh*gw, 2))` — 100% native dynamic resolution!
+        """
+        B, C, Hf, Wf = f_highres.shape
+        gh = max(8, min(80, int(round(Hf / 8.0))))
+        gw = max(8, min(80, int(round(Wf / 8.0))))
+        pooled = F.adaptive_avg_pool2d(f_highres.float(), (gh, gw))          # (B, C, gh, gw)
+        feats = pooled.flatten(2).transpose(1, 2)                            # (B, gh*gw, C)
+        ys = torch.linspace(0.5 / gh, 1.0 - 0.5 / gh, gh, device=f_highres.device, dtype=torch.float32)
+        xs = torch.linspace(0.5 / gw, 1.0 - 0.5 / gw, gw, device=f_highres.device, dtype=torch.float32)
+        gy, gx = torch.meshgrid(ys, xs, indexing="ij")
+        grid_xy = torch.stack([gx, gy], dim=-1).reshape(gh * gw, 2)          # (gh*gw, 2)
+        xy = grid_xy.unsqueeze(0).expand(B, -1, -1)                          # (B, gh*gw, 2)
+        xy_f = _fourier_encode(xy, num_freqs=self.num_freqs)                 # (B, gh*gw, 24)
+        return self.spatial_proj(torch.cat([feats, xy, xy_f], dim=-1)), grid_xy
 
     def forward_per_sample(
         self,
-        h_q: torch.Tensor,           # (L, D_vlm)
-        prev_cursors: torch.Tensor,  # (L, 2) in [0, 1]
-        spatial_kv: torch.Tensor,    # (1, G*G, attn_dim)
+        h_q: torch.Tensor,                # (L, D_vlm)
+        prev_cursors: torch.Tensor,       # (L, 2) in [0, 1]
+        spatial_kv: torch.Tensor,         # (1, gh*gw, attn_dim)
+        grid_xy: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Predict 2D centers `(pred_cursor (L, 2), attn_cursor (L, 2))` in `[0, 1]^2`."""
         pc = prev_cursors.float()
@@ -142,9 +150,8 @@ class CenterCursorCrossAttn(nn.Module):
         a2, attn_w = self.attn2(q, spatial_kv, spatial_kv, need_weights=True, average_attn_weights=True)
         q = self.norm3(q + a2)
 
-        # Direct differentiable 2D Spatial Soft-Argmax over the entire full page!
-        grid_xy = self.grid_xy.to(device=attn_w.device, dtype=attn_w.dtype)  # (G*G, 2)
-        attn_cursor = torch.matmul(attn_w[0], grid_xy)                        # (L, 2)
+        gxy = (grid_xy if grid_xy is not None else self.grid_xy).to(device=attn_w.device, dtype=attn_w.dtype)
+        attn_cursor = torch.matmul(attn_w[0], gxy)                            # (L, 2)
         delta = 0.045 * torch.tanh(self.delta_mlp(q[0]))                      # fine sub-cell refinement
         pred_cursor = (attn_cursor + delta).clamp(0.004, 0.996)
         return pred_cursor, attn_cursor
@@ -244,24 +251,64 @@ class Img2DrawModel(nn.Module):
         prompt_lens: list[int] = prep["prompt_lens"]
         target_lens: list[int] = prep["target_lens"]
         target_ids_list: list[list[int]] = prep["target_token_ids"]
+        tok_to_char_list: list[list[int]] = prep.get(
+            "token_to_char_idx", [list(range(tl)) for tl in target_lens]
+        )
 
-        # Build 2D Reading Cursor `CursorEnc(prev_cx, prev_cy)` deltas for every target token `(b, prompt_len + j)`
+        # Build lossless token-aligned targets & 2D Reading Cursor `CursorEnc(prev_cx, prev_cy)` deltas!
+        # Prefix bytes of multi-byte UTF-8 chars (`c_idx == -1`) keep `prev_cursor` unchanged and get `is_ink = 0.0`,
+        # matching inference 1-to-1 with ZERO truncation (``) on rare CJK & math symbols!
         prev_cursors_per_sample: list[torch.Tensor] = []
         delta_positions: list[tuple[int, int]] = []
+        exp_centers_list: list[torch.Tensor] = []
+        exp_is_ink_list: list[torch.Tensor] = []
+        exp_mods_list: list[torch.Tensor] = []
+        exp_pen3d_list: list[torch.Tensor] = []
         start_cursor = torch.tensor([0.0, 0.0], device=device, dtype=torch.float32)
+        zero_pen3d = torch.zeros((self.cfg.pen3d.num_points, 4), device=device, dtype=torch.float32)
+        zero_pen3d[:, 2] = -1.0
 
-        for b, (p_len, t_len, centers_b) in enumerate(zip(prompt_lens, target_lens, centers_list)):
+        for b, (p_len, t_len, t_map, centers_b, is_ink_b, mods_b, pen3d_b) in enumerate(
+            zip(prompt_lens, target_lens, tok_to_char_list, centers_list, is_ink_list, mods_list, pen3d_list)
+        ):
             pc_b: list[torch.Tensor] = []
-            for j in range(t_len):
-                delta_positions.append((b, p_len + j))
-                if j == 0:
-                    pc_b.append(start_cursor)
+            c_exp: list[torch.Tensor] = []
+            ink_exp: list[torch.Tensor] = []
+            mod_exp: list[torch.Tensor] = []
+            p3_exp: list[torch.Tensor] = []
+            last_ink_cursor = start_cursor
+
+            for k in range(t_len):
+                delta_positions.append((b, p_len + k))
+                pc = last_ink_cursor
+                if self.training and self.cfg.cursor_jitter_train > 0 and k > 0:
+                    pc = (pc + torch.randn_like(pc) * (self.cfg.cursor_jitter_train * 0.65)).clamp(0.0, 1.0)
+                pc_b.append(pc)
+
+                c_idx = t_map[k]
+                if c_idx >= 0:
+                    c_exp.append(centers_b[c_idx])
+                    ink_exp.append(is_ink_b[c_idx])
+                    mod_exp.append(mods_b[c_idx])
+                    p3_exp.append(pen3d_b[c_idx])
+                    if float(is_ink_b[c_idx].item()) > 0.5:
+                        last_ink_cursor = centers_b[c_idx]
                 else:
-                    pc = centers_b[j - 1]
-                    if self.training and self.cfg.cursor_jitter_train > 0:
-                        pc = (pc + torch.randn_like(pc) * (self.cfg.cursor_jitter_train * 0.65)).clamp(0.0, 1.0)
-                    pc_b.append(pc)
+                    c_exp.append(last_ink_cursor)
+                    ink_exp.append(is_ink_b.new_tensor(0.0))
+                    mod_exp.append(mods_b.new_tensor(0))
+                    p3_exp.append(zero_pen3d)
+
             prev_cursors_per_sample.append(torch.stack(pc_b, dim=0))
+            exp_centers_list.append(torch.stack(c_exp, dim=0))
+            exp_is_ink_list.append(torch.stack(ink_exp, dim=0))
+            exp_mods_list.append(torch.stack(mod_exp, dim=0))
+            exp_pen3d_list.append(torch.stack(p3_exp, dim=0))
+
+        centers_list = exp_centers_list
+        is_ink_list = exp_is_ink_list
+        mods_list = exp_mods_list
+        pen3d_list = exp_pen3d_list
 
         prev_cursors_all = torch.cat(prev_cursors_per_sample, dim=0)  # (N_all, 2)
         pc_feat = torch.cat([prev_cursors_all, _fourier_encode(prev_cursors_all, num_freqs=6)], dim=-1)
@@ -276,10 +323,11 @@ class Img2DrawModel(nn.Module):
         )
         logits_raw = bb_out.logits                 # Keep bf16; only cast target slice to fp32 (saves ~3GB VRAM!)
         hidden = bb_out.last_hidden_state.float()  # (B, Seq, D)
-        f_highres = self.highres_encoder(img_tensors)  # (B, C_hr, H/2, W/2)
-        spatial_kv_all = self.cursor_head.encode_spatial_grid(f_highres)
+        H_cur, W_cur = int(img_tensors.shape[-2]), int(img_tensors.shape[-1])
+        f_highres = self.highres_encoder(img_tensors)  # (B, C_hr, H_cur/2, W_cur/2)
+        spatial_kv_all, grid_xy_cur = self.cursor_head.encode_spatial_grid(f_highres)
 
-        # 2. Exact shifted causal LM loss + 2D Center Cursor Cross-Attention across the full page
+        # 2. Exact shifted causal LM loss + 2D Center Cursor Cross-Attention across the native-aspect full image
         lm_losses: list[torch.Tensor] = []
         h_post_list: list[torch.Tensor] = []
         cursor_pred_list: list[torch.Tensor] = []
@@ -293,7 +341,7 @@ class Img2DrawModel(nn.Module):
 
             h_b = self.head_norm(hidden[b, p_len : p_len + t_len, :])  # (t_len, D)
             c_pred_b, c_attn_b = self.cursor_head.forward_per_sample(
-                h_b, prev_cursors_per_sample[b], spatial_kv_all[b:b + 1]
+                h_b, prev_cursors_per_sample[b], spatial_kv_all[b:b + 1], grid_xy=grid_xy_cur
             )
             h_post_list.append(h_b)
             cursor_pred_list.append(c_pred_b)
@@ -348,7 +396,8 @@ class Img2DrawModel(nn.Module):
         )
         with torch.no_grad():
             cur_dist_norm = torch.linalg.norm(c_pred - c_gt, dim=-1)  # (N_ink,)
-            center_err_px = (cur_dist_norm * float(self.cfg.roi_width)).mean()
+            wh_scale = torch.tensor([float(W_cur), float(H_cur)], device=device, dtype=torch.float32)
+            center_err_px = torch.linalg.norm((c_pred - c_gt) * wh_scale, dim=-1).mean()
 
         # 5. Modality classification loss (`printed` vs `handwritten`)
         mod_logits = self.modality_head(h_ink)
@@ -427,7 +476,8 @@ class Img2DrawModel(nn.Module):
             if high_t.any():
                 xy_p = cursors_for_fm[high_t].unsqueeze(1) + tau * torch.sinh(x1_hat[high_t, :, :2].clamp(-3.2, 3.2))
                 xy_g = cursors_for_fm[high_t].unsqueeze(1) + tau * torch.sinh(pen3d_target[high_t, :, :2].clamp(-3.2, 3.2))
-                xy_err_px = (torch.linalg.norm(xy_p - xy_g, dim=-1) * float(self.cfg.roi_width)).mean()
+                wh_scale = torch.tensor([float(W_cur), float(H_cur)], device=device, dtype=torch.float32)
+                xy_err_px = torch.linalg.norm((xy_p - xy_g) * wh_scale, dim=-1).mean()
             else:
                 xy_err_px = loss_fm.new_tensor(0.0)
 
@@ -450,32 +500,53 @@ class Img2DrawModel(nn.Module):
         self,
         pil_image: Image.Image,
         *,
-        max_tokens: int = 240,
+        max_tokens: int = 320,
         flow_steps: int | None = None,
         seed: int = 42,
     ) -> dict[str, Any]:
-        """TRUE Single-Pass Full-Image Autoregressive + Batched Flow Matching Inference (Zero-Box, Zero-Line-Detector)!"""
+        """TRUE Single-Pass Full-Image Autoregressive + Batched Flow Matching Inference (Zero-Box, Zero-Line-Detector)!
+        V6: Lossless multi-byte UTF-8 BPE decoding + clean anti-newline/anti-loop decoding hygiene.
+        """
         self.eval()
         device = next(self.gate_head.parameters()).device
-        W, H = self.cfg.roi_width, self.cfg.roi_height
 
-        if pil_image.size != (W, H):
-            canvas_img = pil_image.convert("RGB").resize((W, H), Image.Resampling.LANCZOS)
+        # Native Dynamic Multi-Resolution: preserve exact aspect ratio (align to 32px for Stride-2/4/8 FPN)!
+        rgb_in = pil_image.convert("RGB")
+        if getattr(self.cfg, "dynamic_resolution", False):
+            W0, H0 = rgb_in.size
+            align = max(16, int(getattr(self.cfg, "dynamic_align", 32)))
+            min_px = float(getattr(self.cfg, "dynamic_min_pixels", 384 * 512))
+            max_px = float(getattr(self.cfg, "dynamic_max_pixels", 1024 * 1024))
+            area = max(1.0, float(W0 * H0))
+            scale = 1.0
+            if area > max_px:
+                scale = math.sqrt(max_px / area)
+            elif area < min_px:
+                scale = math.sqrt(min_px / area)
+            W = max(align * 8, min(1408, int(round(W0 * scale / align)) * align))
+            H = max(align * 8, min(1408, int(round(H0 * scale / align)) * align))
+            canvas_img = rgb_in.resize((W, H), Image.Resampling.LANCZOS) if (W, H) != (W0, H0) else rgb_in
         else:
-            canvas_img = pil_image.convert("RGB")
+            W, H = self.cfg.roi_width, self.cfg.roi_height
+            canvas_img = rgb_in.resize((W, H), Image.Resampling.LANCZOS) if rgb_in.size != (W, H) else rgb_in
 
         img_np = np.asarray(canvas_img, dtype=np.float32) / 255.0
         img_tensor = torch.from_numpy(img_np).permute(2, 0, 1).unsqueeze(0).to(device)
         f_highres = self.highres_encoder(img_tensor)
-        spatial_kv = self.cursor_head.encode_spatial_grid(f_highres)
+        spatial_kv, grid_xy_cur = self.cursor_head.encode_spatial_grid(f_highres)
 
         prompt_inputs = self.backbone.prepare_prompt_inputs([canvas_img], device)
         cur_attn_mask = prompt_inputs["attention_mask"]
         cur_pos = int(prompt_inputs["input_ids"].shape[1])
 
+        nl_token_ids = self.backbone.get_newline_token_ids()
         out0 = self.backbone.forward_with_delta(prompt_inputs, use_cache=True)
         past_kv = out0.past_key_values
-        next_tok = int(out0.logits[0, -1].argmax().item())
+        logits0 = out0.logits[0, -1].clone()
+        # Never start an image with blank leading newlines
+        if nl_token_ids:
+            logits0[nl_token_ids] = -1e9
+        next_tok = int(logits0.argmax().item())
 
         prev_cursor = torch.tensor([[0.0, 0.0]], device=device, dtype=torch.float32)
 
@@ -488,11 +559,16 @@ class Img2DrawModel(nn.Module):
         ink_line_indices: list[int] = []
         cur_line_idx = 0
 
-        for _step in range(max_tokens):
-            if next_tok == self.backbone.eos_token_id or next_tok == self.backbone.pad_token_id:
+        byte_buf: list[int] = []
+        emitted_tok_hist: list[int] = []
+        consec_nl = 0
+        # Allow extra BPE byte steps for multi-byte CJK/math chars
+        max_bpe_steps = int(max_tokens * 1.35)
+
+        for _step in range(max_bpe_steps):
+            if len(ink_chars) >= max_tokens:
                 break
-            ch_str = self.backbone.decode_token_id(next_tok)
-            if not ch_str or ch_str in ("<|im_end|>", "<|endoftext|>"):
+            if next_tok == self.backbone.eos_token_id or next_tok == self.backbone.pad_token_id:
                 break
 
             tok_tensor = torch.tensor([[next_tok]], dtype=torch.long, device=device)
@@ -510,33 +586,68 @@ class Img2DrawModel(nn.Module):
             )
             past_kv = step_out.past_key_values
             cur_pos += 1
+            emitted_tok_hist.append(next_tok)
 
-            h_post = self.head_norm(step_out.last_hidden_state[:, -1, :].float())  # (1, D)
-            gate = float(torch.sigmoid(self.gate_head(h_post)).item())
-
-            if "\n" in ch_str:
-                raw_tokens_text.append("\n")
-                cur_line_idx += 1
-                # Keep prev_cursor unchanged on newline so next token knows which line just ended!
-            elif gate >= 0.40 and ch_str.strip():
-                cursor, _ = self.cursor_head.forward_per_sample(h_post, prev_cursor, spatial_kv)  # (1, 2)
-                mod_prob = F.softmax(self.modality_head(h_post), dim=-1)
-                mod_id = int(mod_prob.argmax(dim=-1).item())
-
-                raw_tokens_text.append(ch_str)
-                ink_chars.append(ch_str)
-                ink_h_list.append(h_post[0])
-                ink_cursors.append(cursor[0])
-                ink_mod_probs.append(mod_prob[0])
-                ink_mod_ids.append(mod_id)
-                ink_line_indices.append(cur_line_idx)
-                prev_cursor = cursor
+            # Reconstruct complete UTF-8 character or atomic special token cleanly (ZERO ``!)
+            is_complete = False
+            ch_str = ""
+            if self.backbone.is_special_token_id(next_tok):
+                byte_buf.clear()
+                ch_str = self.backbone.decode_token_id(next_tok)
+                is_complete = True
             else:
-                # Non-ink whitespace token
-                if ch_str.isspace():
-                    raw_tokens_text.append(ch_str)
+                byte_buf.append(next_tok)
+                decoded = self.backbone.decode_token_ids(byte_buf)
+                if decoded in ("<|im_end|>", "<|endoftext|>"):
+                    break
+                if ("\ufffd" not in decoded) or (len(byte_buf) >= 4):
+                    ch_str = decoded
+                    byte_buf.clear()
+                    is_complete = True
 
-            next_tok = int(step_out.logits[0, -1].argmax().item())
+            if is_complete and ch_str:
+                h_post = self.head_norm(step_out.last_hidden_state[:, -1, :].float())  # (1, D)
+                gate = float(torch.sigmoid(self.gate_head(h_post)).item())
+
+                if "\n" in ch_str and not ch_str.strip():
+                    if consec_nl < 1:
+                        raw_tokens_text.append("\n")
+                        cur_line_idx += 1
+                    consec_nl += 1
+                elif gate >= 0.38 and ch_str.strip():
+                    consec_nl = 0
+                    cursor, _ = self.cursor_head.forward_per_sample(
+                        h_post, prev_cursor, spatial_kv, grid_xy=grid_xy_cur
+                    )  # (1, 2)
+                    mod_prob = F.softmax(self.modality_head(h_post), dim=-1)
+                    mod_id = int(mod_prob.argmax(dim=-1).item())
+
+                    raw_tokens_text.append(ch_str)
+                    ink_chars.append(ch_str)
+                    ink_h_list.append(h_post[0])
+                    ink_cursors.append(cursor[0])
+                    ink_mod_probs.append(mod_prob[0])
+                    ink_mod_ids.append(mod_id)
+                    ink_line_indices.append(cur_line_idx)
+                    prev_cursor = cursor
+                else:
+                    if ch_str.isspace():
+                        raw_tokens_text.append(ch_str)
+
+            # Anti-loop hygiene: break cleanly if an identical 6-token phrase cycles 3x in a row
+            if len(emitted_tok_hist) >= 18:
+                tail = emitted_tok_hist[-18:]
+                if tail[:6] == tail[6:12] == tail[12:18]:
+                    break
+
+            next_logits = step_out.logits[0, -1].clone()
+            # Never emit >1 consecutive blank newline (kills `\n\n\n\n...` hallucination completely!)
+            if consec_nl >= 1 and nl_token_ids:
+                next_logits[nl_token_ids] = -1e9
+            # Prevent 9+ identical repeated tokens (while cleanly preserving `"的的的的的"` 5-7x stress tests!)
+            if len(emitted_tok_hist) >= 8 and len(set(emitted_tok_hist[-8:])) == 1:
+                next_logits[emitted_tok_hist[-1]] = -1e9
+            next_tok = int(next_logits.argmax().item())
 
         chars_result: list[dict[str, Any]] = []
         strokes_all: list[dict[str, Any]] = []

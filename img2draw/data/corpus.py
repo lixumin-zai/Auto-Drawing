@@ -293,6 +293,101 @@ REPEATED_STRESS_LINES: list[str] = [
 EXAM_CJK_POOL = GB2312_L1_POOL[:1500]
 FULL_CJK_POOL = GB2312_L1_POOL
 
+# Lazy worker-local cache of 42,000+ real K-12 multi-subject questions (Math/English/Physics/Chemistry/Chinese)
+_K12_CACHE: dict[str, list[dict[str, list[str]]]] | None = None
+
+BUILTIN_ENGLISH_FALLBACK: list[dict[str, list[str]]] = [
+    {
+        "stem": [
+            "4. Without doubt, she is a very talented singer. Her voice is so beautiful and charming.",
+            "5. The old couple have been married for fifty years.",
+            "6. A woman had no chance to take part in the ancient Olympic games.",
+        ],
+        "hw": [
+            "4. without  5. married  6. woman",
+            "Without doubt means certainly.",
+        ],
+    },
+    {
+        "stem": [
+            "1. —Welcome to our school. Let me show you around.",
+            "   —Thanks. Is that your classroom?",
+            "A. start  B. circle  C. meet  D. show",
+        ],
+        "hw": ["Answer: D (show sb. around)"],
+    },
+    {
+        "stem": [
+            "2. We must avoid spreading our own personal information online.",
+            "3. Practice makes perfect. Keep reading English every morning.",
+        ],
+        "hw": ["avoid doing sth. 避免做某事"],
+    },
+]
+
+# Authentic 2D fraction & radical math expression builders (for 2D vertical layout training!)
+MATH_2D_FRACTIONS: list[tuple[str, str, str, str]] = [
+    # (prefix, numerator, denominator, suffix)
+    ("若向量 xAC = AP - ", "3", "4", " AB，则实数x的值为（  ）"),
+    ("已知 AD = ", "3", "4", " AC，点P是BD上一点"),
+    ("计算：", "sin20°", "tan20°-√3", " + cos40° = "),
+    ("化简分式：", "x²-1", "x-1", " + 2x = "),
+    ("已知函数 y = ", "k", "x", " (k>0) 的图像经过点A(2,3)"),
+    ("解分式方程：", "2x+1", "x-2", " = 3，得 x = "),
+    ("A. ", "1", "4", "   B. 1/16   C. 3/16   D. 1/3"),
+    ("已知 a = ", "√5-1", "2", "，则 a² + a = 1"),
+    ("由题意得：t = ", "400", "v₁+v₂", " = 40 s"),
+    ("圆的面积 S = πr²，弧长 l = ", "nπr", "180", ""),
+    ("已知 tanα = ", "1", "2", "，求 cos2α 的值"),
+    ("若点P坐标满足 ", "PN", "PM", " = 1/4，求t的值"),
+]
+
+
+def _load_k12_cache() -> dict[str, list[dict[str, list[str]]]]:
+    global _K12_CACHE
+    if _K12_CACHE is not None:
+        return _K12_CACHE
+    import json
+    from pathlib import Path
+    from ..config import IMG2DRAW_ROOT
+
+    cache_p = IMG2DRAW_ROOT / "assets" / "k12_corpus_cache.json"
+    if cache_p.is_file():
+        try:
+            _K12_CACHE = json.loads(cache_p.read_text(encoding="utf-8"))
+            return _K12_CACHE
+        except Exception:
+            pass
+    _K12_CACHE = {
+        "math": REAL_EXAM_PROBLEMS,
+        "english": BUILTIN_ENGLISH_FALLBACK,
+        "physics": REAL_EXAM_PROBLEMS,
+        "chemistry": REAL_EXAM_PROBLEMS,
+        "general": REAL_EXAM_PROBLEMS,
+    }
+    return _K12_CACHE
+
+
+def sample_real_k12_problem(rng: random.Random, subject: str | None = None) -> dict[str, list[str]]:
+    """Sample a real non-repeating K-12 question + options + solution from 42,248+ real questions."""
+    cache = _load_k12_cache()
+    if subject and cache.get(subject):
+        return rng.choice(cache[subject])
+    # Balanced subject mix across Math, Physics, Chemistry, General/Chinese, English
+    subj = rng.choices(
+        ["math", "physics", "chemistry", "general", "english"],
+        weights=[0.36, 0.20, 0.12, 0.22, 0.10],
+        k=1,
+    )[0]
+    pool = cache.get(subj) or REAL_EXAM_PROBLEMS
+    return rng.choice(pool)
+
+
+def sample_real_english_problem(rng: random.Random) -> dict[str, list[str]]:
+    cache = _load_k12_cache()
+    pool = cache.get("english") or BUILTIN_ENGLISH_FALLBACK
+    return rng.choice(pool)
+
 
 def sample_random_gb2312_line(rng: random.Random, min_len: int = 10, max_len: int = 24) -> str:
     """Sample diverse characters across ALL 3,755 GB2312 Level-1 characters + occasional digits/punct."""

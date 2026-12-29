@@ -26,12 +26,14 @@ from typing import Any
 import numpy as np
 import torch
 import torch.distributed as dist
+import torch.nn.functional as F
 from torch.nn.parallel import DistributedDataParallel as DDP
+from PIL import Image
 from torch.utils.data import DataLoader
 from torch.utils.data.distributed import DistributedSampler
 
 from .config import BackboneConfig, FlowHeadConfig, ModelConfig, Pen3DConfig
-from .data.dataset import Img2DrawFullImageDataset, collate_img2draw_batch
+from .data.dataset import BucketedDistributedBatchSampler, Img2DrawFullImageDataset, collate_img2draw_batch
 from .data.generator import SyntheticDatasetGenerator
 from .evaluate import evaluate_model_on_val
 from .models.backbones import list_backbones
@@ -44,6 +46,59 @@ def set_seed(seed: int) -> None:
     torch.manual_seed(seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
+
+
+def _randomize_batch_resolution(
+    batch: dict[str, Any],
+    *,
+    epoch: int,
+    step: int,
+    seed: int,
+    max_pixels: int = 1024 * 1024,
+    min_side: int = 320,
+    max_side: int = 1248,
+    align: int = 32,
+) -> tuple[int, int]:
+    """On-the-fly continuous random resolution & aspect-ratio jitter per step (synchronized across all DDP ranks!).
+
+    Turns 9 coarse base aspect buckets into 400+ continuous real-world `(W, H)` resolutions (320px..1248px)
+    with ZERO extra disk storage and 0.00px exact target alignment (since `centers` & `pen3d` are [0,1]^2 invariant!).
+    """
+    H0, W0 = int(batch["img_tensors"].shape[-2]), int(batch["img_tensors"].shape[-1])
+    rng = random.Random(seed + epoch * 100003 + step * 997)
+    if rng.random() > 0.88:
+        return W0, H0
+
+    scale = rng.uniform(0.55, 1.15)
+    ar_jitter = rng.uniform(0.84, 1.19)
+    w_raw = W0 * scale * math.sqrt(ar_jitter)
+    h_raw = H0 * scale / math.sqrt(ar_jitter)
+
+    area = w_raw * h_raw
+    if area > float(max_pixels):
+        shrink = math.sqrt(float(max_pixels) / area)
+        w_raw *= shrink
+        h_raw *= shrink
+
+    W_new = max(min_side, min(max_side, int(round(w_raw / align)) * align))
+    H_new = max(min_side, min(max_side, int(round(h_raw / align)) * align))
+    while W_new * H_new > max_pixels and max(W_new, H_new) > min_side:
+        if W_new >= H_new:
+            W_new -= align
+        else:
+            H_new -= align
+
+    if W_new == W0 and H_new == H0:
+        return W0, H0
+
+    batch["pil_images"] = [im.resize((W_new, H_new), Image.Resampling.LANCZOS) for im in batch["pil_images"]]
+    batch["img_tensors"] = F.interpolate(
+        batch["img_tensors"], size=(H_new, W_new), mode="bilinear", align_corners=False
+    )
+    batch["ink_masks"] = F.interpolate(
+        batch["ink_masks"].unsqueeze(1), size=(H_new, W_new), mode="bilinear", align_corners=False
+    ).squeeze(1)
+    return W_new, H_new
 
 
 def _build_optimizer(model: Img2DrawModel, lr_heads: float, lr_lora: float, weight_decay: float) -> torch.optim.Optimizer:
@@ -68,8 +123,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Train decoupled Full-Image Zero-Box Img2Draw (VLM + Flow Matching).")
     parser.add_argument("--backbone", type=str, default="qwen3_5", choices=list_backbones())
     parser.add_argument("--model-path", type=str, default="/mnt/cfs/theta/models/Qwen/Qwen3.5-2B")
-    parser.add_argument("--data-dir", type=str, default="img2draw/data_v5_realdomain")
-    parser.add_argument("--output-dir", type=str, default="img2draw/checkpoints/qwen35_2b_v5_realdomain")
+    parser.add_argument("--data-dir", type=str, default="img2draw/data_v6_universal")
+    parser.add_argument("--output-dir", type=str, default="img2draw/checkpoints/qwen35_2b_v6_universal")
     parser.add_argument("--init-from", type=str, default="", help="Optional V4/V5 checkpoint dir or .pt for warm-start!")
     parser.add_argument(
         "--init-heads-only",
@@ -77,21 +132,21 @@ def main() -> None:
         help="Warm-start ONLY geometric/flow heads from --init-from while keeping Qwen3.5-2B native weights + fresh LoRA!",
     )
     parser.add_argument("--auto-generate-data", action="store_true")
-    parser.add_argument("--num-train", type=int, default=36000)
+    parser.add_argument("--num-train", type=int, default=45000)
     parser.add_argument("--num-val", type=int, default=300)
     parser.add_argument("--num-pages", type=int, default=16)
-    parser.add_argument("--canvas-size", type=int, default=896)
-    parser.add_argument("--batch-size", type=int, default=4)
-    parser.add_argument("--grad-accum", type=int, default=1)
+    parser.add_argument("--canvas-size", type=int, default=1024)
+    parser.add_argument("--batch-size", type=int, default=3)
+    parser.add_argument("--grad-accum", type=int, default=2)
     parser.add_argument("--phase-a-epochs", type=int, default=1)
-    parser.add_argument("--phase-b-epochs", type=int, default=10)
+    parser.add_argument("--phase-b-epochs", type=int, default=7)
     parser.add_argument("--lr-heads", type=float, default=3.0e-4)
     parser.add_argument("--lr-lora", type=float, default=1.0e-4)
     parser.add_argument("--lora-r", type=int, default=16)
     parser.add_argument("--dit-dim", type=int, default=512)
     parser.add_argument("--dit-depth", type=int, default=8)
     parser.add_argument("--highres-dim", type=int, default=128)
-    parser.add_argument("--cursor-grid", type=int, default=56)
+    parser.add_argument("--cursor-grid", type=int, default=64)
     parser.add_argument("--max-flow-chars", type=int, default=160)
     parser.add_argument("--lambda-cursor", type=float, default=12.0)
     parser.add_argument("--lambda-fm", type=float, default=5.0)
@@ -104,10 +159,11 @@ def main() -> None:
     args = parser.parse_args()
 
     # Enable TF32 for maximum throughput on RTX PRO 5000 Blackwell
+    # Keep cudnn.benchmark=False for continuous dynamic random resolutions (avoids 3x re-autotuning stall!)
     if torch.cuda.is_available():
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
-        torch.backends.cudnn.benchmark = True
+        torch.backends.cudnn.benchmark = False
 
     world_size = int(os.environ.get("WORLD_SIZE", "1"))
     rank = int(os.environ.get("RANK", "0"))
@@ -152,20 +208,28 @@ def main() -> None:
             flush=True,
         )
 
-    train_sampler = (
-        DistributedSampler(train_ds, num_replicas=world_size, rank=rank, shuffle=True, drop_last=True)
-        if is_ddp
-        else None
-    )
-    train_loader = DataLoader(
+    train_batch_sampler = BucketedDistributedBatchSampler(
         train_ds,
         batch_size=args.batch_size,
-        shuffle=(train_sampler is None),
-        sampler=train_sampler,
+        num_replicas=world_size,
+        rank=rank,
+        shuffle=True,
+        seed=args.seed,
+        drop_last=True,
+    )
+    if is_main:
+        bucket_summary = {f"{w}x{h}": len(v) for (w, h), v in sorted(train_batch_sampler.buckets.items())}
+        print(
+            f"[Train] Dynamic Resolution Buckets ({len(bucket_summary)}): {bucket_summary} | "
+            f"batches/rank={len(train_batch_sampler)}",
+            flush=True,
+        )
+    train_loader = DataLoader(
+        train_ds,
+        batch_sampler=train_batch_sampler,
         num_workers=args.num_workers,
         collate_fn=collate_img2draw_batch,
         pin_memory=True,
-        drop_last=True,
         persistent_workers=(args.num_workers > 0),
     )
 
@@ -254,8 +318,7 @@ def main() -> None:
     ]
 
     for epoch in range(1, total_epochs + 1):
-        if train_sampler is not None:
-            train_sampler.set_epoch(epoch)
+        train_batch_sampler.set_epoch(epoch)
 
         is_phase_b = epoch > args.phase_a_epochs
         if epoch == args.phase_a_epochs + 1:
@@ -281,6 +344,9 @@ def main() -> None:
         optimizer.zero_grad(set_to_none=True)
 
         for b_idx, batch in enumerate(train_loader):
+            w_step, h_step = _randomize_batch_resolution(
+                batch, epoch=epoch, step=b_idx, seed=args.seed, max_pixels=args.canvas_size * args.canvas_size
+            )
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
                 res = train_model(
                     batch,
@@ -312,7 +378,7 @@ def main() -> None:
                 avg = {k: v / max(1, n_batches) for k, v in accum.items()}
                 rate = (n_batches * args.batch_size * world_size) / max(0.1, time.time() - ep_t0)
                 print(
-                    f"  [Ep {epoch:02d}/{total_epochs} | {phase_name} | {b_idx+1:04d}/{len(train_loader)} | {rate:.1f} img/s] "
+                    f"  [Ep {epoch:02d}/{total_epochs} | {phase_name} | {b_idx+1:04d}/{len(train_loader)} | {w_step}x{h_step} | {rate:.1f} img/s] "
                     f"loss={avg['loss']:.3f} lm={avg['loss_lm']:.3f} cur_px={avg['center_err_px']:.2f} "
                     f"mod={avg['mod_acc']:.3f} fm={avg['loss_fm']:.4f} xy_px={avg['xy_err_px']:.2f} "
                     f"rnd={avg['loss_render']:.3f} z={avg['z_acc']:.3f}",

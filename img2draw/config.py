@@ -108,29 +108,48 @@ class FlowHeadConfig:
     grid_sample_start_t: float = 0.25
 
 
+# Native Dynamic Multi-Resolution Buckets `(W, H)` (all multiples of 32 for Stride-2/4/8 FPN & 16px Cursor Grid!)
+# Spans wide single-line strips, 2.2:1 App screenshots, 16:9 / 4:3 / 3:4 / 5:8 phone photos, and 1:1 pages — ZERO letterbox!
+DYNAMIC_RESOLUTION_BUCKETS: tuple[tuple[int, int], ...] = (
+    (1024, 384),   # 2.67:1 wide single/two-line strip & narrow question crop
+    (1120, 512),   # 2.19:1 wide landscape App screenshot (e.g. 1284x594)
+    (1152, 640),   # 1.80:1 16:9 horizontal exam photo (e.g. 1920x1080)
+    (1024, 768),   # 4:3 horizontal textbook/notebook photo (e.g. 4160x3120)
+    (768, 576),    # 4:3 lower-resolution photo (scale invariance!)
+    (896, 896),    # 1:1 medium square photo
+    (1024, 1024),  # 1:1 high-resolution dense square page
+    (768, 1024),   # 3:4 portrait smartphone photo (e.g. 3000x4000, 1944x2592)
+    (640, 1024),   # 5:8 tall smartphone PDF screenshot (e.g. 1600x2560)
+)
+
+
 @dataclass
 class ModelConfig:
-    """Full decoupled Zero-Box Zero-Line-Detector Full-Image Img2DrawModel configuration."""
+    """Full decoupled Zero-Box Zero-Line-Detector Native Multi-Resolution Img2DrawModel configuration."""
     backbone: BackboneConfig = field(default_factory=BackboneConfig)
     flow: FlowHeadConfig = field(default_factory=FlowHeadConfig)
     pen3d: Pen3DConfig = field(default_factory=Pen3DConfig)
-    roi_height: int = 896
-    roi_width: int = 896
-    cursor_grid_size: int = 56  # 56x56 = 3,136 2D spatial slots (16px stride on 896x896!)
+    roi_height: int = 1024
+    roi_width: int = 1024
+    cursor_grid_size: int = 64  # Base reference; CenterCursorCrossAttn dynamically adapts to (H//16, W//16) for ANY (H, W)!
+    dynamic_resolution: bool = True
+    dynamic_min_pixels: int = 320 * 448
+    dynamic_max_pixels: int = 1024 * 1024
+    dynamic_align: int = 32
     num_modalities: int = 3
-    cursor_jitter_train: float = 0.009
+    cursor_jitter_train: float = 0.008
     cursor_pred_mix_prob: float = 0.50
     max_flow_chars_per_batch: int = 160
 
 
 @dataclass
 class TrainConfig:
-    data_dir: str = "data_v5_realdomain"
-    output_dir: str = "checkpoints/qwen35_2b_v5_realdomain"
-    batch_size: int = 4
-    grad_accum: int = 1
+    data_dir: str = "data_v6_universal"
+    output_dir: str = "checkpoints/qwen35_2b_v6_universal"
+    batch_size: int = 3
+    grad_accum: int = 2
     phase_a_epochs: int = 1
-    phase_b_epochs: int = 10
+    phase_b_epochs: int = 7
     lr_heads: float = 3.0e-4
     lr_lora: float = 1.0e-4
     weight_decay: float = 0.01

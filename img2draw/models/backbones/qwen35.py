@@ -88,10 +88,17 @@ class Qwen35VLBackbone(BaseVLMBackbone):
                     init_delta[i] = target_vec - emb_w[sid]
         self.special_token_delta = nn.Parameter(init_delta)
 
-        # Single-char / single-special-token encoding cache
-        self._char_id_cache: dict[str, int] = {
-            tok_str: self._special_ids[i] for i, tok_str in enumerate(EXTRA_SPECIAL_TOKENS)
+        # Lossless char / special-token -> list[int] BPE token cache (handles multi-byte UTF-8 CJK & math symbols!)
+        self._char_ids_cache: dict[str, list[int]] = {
+            tok_str: [self._special_ids[i]] for i, tok_str in enumerate(EXTRA_SPECIAL_TOKENS)
         }
+        self._special_id_set: set[int] = set(self._special_ids)
+        nl_ids: set[int] = set()
+        for nl_s in ("\n", "\n\n", "\n\n\n"):
+            for tid in self.tokenizer.encode(nl_s, add_special_tokens=False):
+                if "\n" in self.tokenizer.decode([tid], skip_special_tokens=False) and not self.tokenizer.decode([tid], skip_special_tokens=False).strip():
+                    nl_ids.add(int(tid))
+        self._newline_token_ids: list[int] = sorted(nl_ids)
 
         self.has_lora = False
         if cfg.use_lora:
@@ -138,16 +145,35 @@ class Qwen35VLBackbone(BaseVLMBackbone):
         return self.vlm.get_input_embeddings()
 
     def encode_char_list(self, chars: list[str]) -> list[int]:
-        ids: list[int] = []
-        for ch in chars:
-            if ch not in self._char_id_cache:
-                toks = self.tokenizer.encode(ch, add_special_tokens=False)
-                self._char_id_cache[ch] = int(toks[0]) if toks else self._pad_id
-            ids.append(self._char_id_cache[ch])
-        return ids
+        flat_ids, _ = self.encode_chars_expanded(chars)
+        return flat_ids
+
+    def encode_chars_expanded(self, chars: list[str]) -> tuple[list[int], list[int]]:
+        """Lossless multi-byte BPE encoding: NEVER truncates 2/3-byte UTF-8 CJK or math symbols (`⊥, ≌, ①, √, 癸`)."""
+        flat_ids: list[int] = []
+        tok_to_char: list[int] = []
+        for j, ch in enumerate(chars):
+            toks = self._char_ids_cache.get(ch)
+            if toks is None:
+                enc = [int(t) for t in self.tokenizer.encode(ch, add_special_tokens=False)]
+                toks = enc if enc else [self._pad_id]
+                self._char_ids_cache[ch] = toks
+            for k, tid in enumerate(toks):
+                flat_ids.append(tid)
+                tok_to_char.append(j if k == len(toks) - 1 else -1)
+        return flat_ids, tok_to_char
 
     def decode_token_id(self, token_id: int) -> str:
         return self.tokenizer.decode([int(token_id)], skip_special_tokens=False)
+
+    def decode_token_ids(self, token_ids: list[int]) -> str:
+        return self.tokenizer.decode([int(t) for t in token_ids], skip_special_tokens=False)
+
+    def is_special_token_id(self, token_id: int) -> bool:
+        return int(token_id) in self._special_id_set
+
+    def get_newline_token_ids(self) -> list[int]:
+        return list(self._newline_token_ids)
 
     def _build_prompt_str(self, img: Image.Image) -> str:
         messages = [
@@ -194,16 +220,18 @@ class Qwen35VLBackbone(BaseVLMBackbone):
         per_sample_prompts: list[dict[str, torch.Tensor]] = []
         prompt_lens: list[int] = []
         target_ids_list: list[list[int]] = []
+        token_to_char_list: list[list[int]] = []
         target_lens: list[int] = []
 
         for img, chars in zip(pil_images, chars_list):
             p_str = self._build_prompt_str(img)
             po = self.processor(text=[p_str], images=[img], return_tensors="pt")
             p_len = int(po["input_ids"].shape[1])
-            t_ids = self.encode_char_list(chars)
+            t_ids, t_map = self.encode_chars_expanded(chars)
             per_sample_prompts.append(po)
             prompt_lens.append(p_len)
             target_ids_list.append(t_ids)
+            token_to_char_list.append(t_map)
             target_lens.append(len(t_ids))
 
         max_seq = max(pl + tl for pl, tl in zip(prompt_lens, target_lens))
@@ -247,6 +275,7 @@ class Qwen35VLBackbone(BaseVLMBackbone):
             "prompt_lens": prompt_lens,
             "target_lens": target_lens,
             "target_token_ids": target_ids_list,
+            "token_to_char_idx": token_to_char_list,
             "lm_labels": lm_labels.to(device),
         }
 

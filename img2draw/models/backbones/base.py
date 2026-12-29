@@ -52,11 +52,29 @@ class BaseVLMBackbone(nn.Module, ABC):
 
     @abstractmethod
     def encode_char_list(self, chars: list[str]) -> list[int]:
-        """Strictly map each character/symbol to ONE single token ID (preventing multi-CJK BPE merges)."""
+        """Legacy single-token mapping per character/symbol."""
+
+    def encode_chars_expanded(self, chars: list[str]) -> tuple[list[int], list[int]]:
+        """Lossless multi-byte BPE mapping: returns `(flat_token_ids, token_to_char_idx)` where
+        prefix bytes of a multi-byte character map to `-1` (LM+gate=0 only) and the final
+        completing token maps to the character index `j` (Cursor+Modality+Flow supervision!).
+        """
+        ids = self.encode_char_list(chars)
+        return ids, list(range(len(ids)))
 
     @abstractmethod
     def decode_token_id(self, token_id: int) -> str:
         """Decode a single token ID back to its character/symbol string."""
+
+    def decode_token_ids(self, token_ids: list[int]) -> str:
+        """Decode one or more byte-BPE token IDs into a complete UTF-8 string."""
+        return "".join(self.decode_token_id(t) for t in token_ids)
+
+    def is_special_token_id(self, token_id: int) -> bool:
+        return False
+
+    def get_newline_token_ids(self) -> list[int]:
+        return []
 
     @abstractmethod
     def prepare_training_inputs(
