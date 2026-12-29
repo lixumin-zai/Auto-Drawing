@@ -1,0 +1,8 @@
+{
+  "name": "auto-draw-studio",
+  "version": "0.1.0",
+  "description": "Auto-Draw Studio 单技能插件：由当前 Agent 直接看图规划并驱动确定性单线笔顺与 SVG 手绘引擎生成新图、Mask 与完整书写轨迹",
+  "skills": [
+    "skills/auto-draw"
+  ]
+}

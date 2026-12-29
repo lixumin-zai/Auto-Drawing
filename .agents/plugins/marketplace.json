@@ -1,0 +1,11 @@
+{
+  "name": "auto-draw-studio-local",
+  "version": "0.1.0",
+  "plugins": [
+    {
+      "name": "auto-draw-studio",
+      "path": "plugins/auto-draw-studio",
+      "description": "自动手写字迹、SVG 手绘图形、像素级 Mask 与完整书写轨迹生成插件（$auto-draw）"
+    }
+  ]
+}

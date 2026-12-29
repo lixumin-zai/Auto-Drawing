@@ -1,0 +1,18 @@
+{
+  "name": "auto-draw-studio-workspace",
+  "private": true,
+  "scripts": {
+    "setup": "npm --prefix frontend install",
+    "dev": "npm --prefix frontend run dev",
+    "build": "npm --prefix frontend run build",
+    "preview": "npm --prefix frontend run preview",
+    "backend": "backend/.venv/bin/uvicorn main:app --app-dir backend --reload --port 8175",
+    "download-strokes": "backend/.venv/bin/python scripts/download_stroke_libs.py",
+    "demo": "backend/.venv/bin/python scripts/generate_demos.py",
+    "harness": "backend/.venv/bin/python backend/harness.py",
+    "batch-draw": "backend/.venv/bin/python backend/batch_draw.py",
+    "plugin": "python3 plugins/auto-draw-studio/skills/auto-draw/scripts/run.py",
+    "test:api": "backend/.venv/bin/python -m unittest discover -s backend/tests -p 'test_*.py' -v",
+    "test:plugin": "backend/.venv/bin/python -B -m unittest discover -s plugins/auto-draw-studio/skills/auto-draw/scripts -p 'test_*.py' -v"
+  }
+}

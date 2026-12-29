@@ -1,0 +1,8 @@
+{
+  "name": "auto-draw-studio",
+  "version": "0.1.0",
+  "description": "Auto-Draw Studio Codex Plugin ($auto-draw)",
+  "skills": [
+    "skills/auto-draw"
+  ]
+}

@@ -1,0 +1,199 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Img2Draw Studio · 整图印刷+手写轨迹恢复工作台</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="logo-dot"></div>
+      <div>
+        <h1>Img2Draw Studio</h1>
+        <span class="subtitle">解耦 VLM + 3D 连续笔尖 Flow Matching · 全图印刷 &amp; 手写书写轨迹恢复</span>
+      </div>
+    </div>
+    <div class="status-pills" id="statusPills">
+      <span class="pill pill-accent" id="pillBackbone">Backbone: 加载中...</span>
+      <span class="pill" id="pillGpu">GPU: ...</span>
+      <span class="pill" id="pillParams">Params: ...</span>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <!-- Left Sidebar: Upload, Custom Generator & Sample Gallery -->
+    <aside class="panel left-panel">
+      <section class="card">
+        <h2>1. 上传图片实时推理</h2>
+        <label class="dropzone" id="dropzone">
+          <input type="file" id="fileInput" accept="image/*" hidden />
+          <div class="drop-icon">⬆</div>
+          <div class="drop-title">点击或拖拽上传图片</div>
+          <div class="drop-hint">支持包含印刷体、手写体的整页试卷或单行照片</div>
+        </label>
+        <div class="control-row">
+          <label class="small-label">Flow 步数: <b id="stepsVal">12</b></label>
+          <input type="range" id="flowSteps" min="4" max="20" value="12" />
+        </div>
+        <label class="check-row">
+          <input type="checkbox" id="forceSingleLine" />
+          <span>强制按单行模式推理</span>
+        </label>
+      </section>
+
+      <section class="card">
+        <h2>2. 现场合成混排图并推理</h2>
+        <div class="form-group">
+          <label class="small-label">印刷体片段 (宋/黑/教材体)</label>
+          <input type="text" id="customPrinted" value="1.解方程2x-5=1，得" />
+        </div>
+        <div class="form-group">
+          <label class="small-label">手写体片段 (神经网络笔迹)</label>
+          <input type="text" id="customHw" value="x=3" />
+        </div>
+        <div class="btn-row">
+          <button class="btn btn-primary" id="btnGenLine">合成单行并推理</button>
+          <button class="btn btn-secondary" id="btnGenPage">随机整页试卷推理</button>
+        </div>
+      </section>
+
+      <section class="card sample-card">
+        <div class="tabs-mini">
+          <button class="tab-mini active" data-tab="pages">留出整页样本</button>
+          <button class="tab-mini" data-tab="val">验证集单行</button>
+        </div>
+        <div class="sample-list" id="sampleList">
+          <div class="muted">加载样本列表中...</div>
+        </div>
+      </section>
+    </aside>
+
+    <!-- Center Stage: Animated Canvas Playback & Controls -->
+    <section class="stage-panel">
+      <div class="stage-toolbar">
+        <div class="tool-group">
+          <button class="btn btn-play" id="btnPlayPause">▶ 播放轨迹</button>
+          <button class="btn btn-ghost" id="btnReplay">↺ 重播</button>
+          <select id="speedSelect" class="select-sm">
+            <option value="0.35">0.35x 慢速观察</option>
+            <option value="0.7">0.7x</option>
+            <option value="1.0" selected>1.0x 原速</option>
+            <option value="2.0">2.0x</option>
+            <option value="4.0">4.0x 极速</option>
+          </select>
+        </div>
+        <div class="tool-group">
+          <select id="filterMode" class="select-sm">
+            <option value="all">显示全部 (印刷+手写)</option>
+            <option value="printed">仅显示印刷体轨迹</option>
+            <option value="handwritten">仅显示手写体轨迹</option>
+          </select>
+          <select id="colorMode" class="select-sm">
+            <option value="modality">按印刷/手写配色</option>
+            <option value="time">按时间梯度 (蓝→红)</option>
+            <option value="ink">按原图采样墨色</option>
+          </select>
+          <label class="check-inline"><input type="checkbox" id="showBoxes" checked /> 中心光标</label>
+          <label class="check-inline"><input type="checkbox" id="showTravel" checked /> 提笔虚线</label>
+        </div>
+      </div>
+
+      <div class="canvas-shell" id="canvasShell">
+        <canvas id="trajCanvas"></canvas>
+        <div class="loading-overlay hidden" id="loadingOverlay">
+          <div class="spinner"></div>
+          <div id="loadingText">正在 GPU 上运行整图端到端 Qwen3.5-2B + Flow Matching 推理...</div>
+        </div>
+      </div>
+
+      <div class="scrubber-bar">
+        <span class="time-badge" id="progressBadge">0 / 0 笔 · 0.0s</span>
+        <input type="range" id="scrubber" min="0" max="1000" value="1000" />
+        <div class="bg-slider-wrap">
+          <span class="small-label">底图透明度</span>
+          <input type="range" id="bgOpacity" min="0" max="100" value="42" />
+        </div>
+        <button class="btn btn-ghost btn-xs" id="btnDownloadJson">下载 JSON</button>
+        <button class="btn btn-ghost btn-xs" id="btnDownloadSvg">下载 SVG</button>
+      </div>
+
+      <div class="legend-strip">
+        <span><i class="dot dot-printed"></i> 印刷体轨迹 (Printed)</span>
+        <span><i class="dot dot-hw"></i> 手写体轨迹 (Handwritten)</span>
+        <span><i class="dot dot-start"></i> 落笔起点</span>
+        <span><i class="dot dot-travel"></i> 提笔空中移动</span>
+        <span class="spacer"></span>
+        <span id="sourceTag" class="muted">等待推理...</span>
+      </div>
+    </section>
+
+    <!-- Right Inspector: Live Metrics, Per-Char Table & Training Curves -->
+    <aside class="panel right-panel">
+      <div class="tabs-right">
+        <button class="tab-right active" data-rtab="inspect">推理结果分析</button>
+        <button class="tab-right" data-rtab="training">训练与评测曲线</button>
+      </div>
+
+      <div id="rtab-inspect" class="rtab-pane active">
+        <div class="metric-grid">
+          <div class="metric-box">
+            <div class="m-label">GPU 推理耗时</div>
+            <div class="m-val" id="mInferMs">-</div>
+          </div>
+          <div class="metric-box">
+            <div class="m-label">像素对齐 IoU</div>
+            <div class="m-val accent" id="mPixelIou">-</div>
+          </div>
+          <div class="metric-box">
+            <div class="m-label">印刷 / 手写字数</div>
+            <div class="m-val" id="mModSplit">-</div>
+          </div>
+          <div class="metric-box">
+            <div class="m-label">总笔画 / 点数</div>
+            <div class="m-val" id="mStrokes">-</div>
+          </div>
+        </div>
+
+        <div class="card compact">
+          <h3>识别文本对比</h3>
+          <div class="text-compare">
+            <div class="tc-row"><span class="tc-tag">预测</span><pre id="predTextBox">—</pre></div>
+            <div class="tc-row" id="gtTextRow"><span class="tc-tag gt">参考</span><pre id="gtTextBox">—</pre></div>
+          </div>
+        </div>
+
+        <div class="card compact char-list-card">
+          <h3>逐字 Token &amp; 轨迹明细（悬停高亮）</h3>
+          <div class="char-table-wrap">
+            <table class="char-table">
+              <thead>
+                <tr><th>#</th><th>字</th><th>模态</th><th>笔画</th><th>置信度</th></tr>
+              </thead>
+              <tbody id="charTableBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <div id="rtab-training" class="rtab-pane">
+        <div class="card compact">
+          <h3>解耦骨架配置</h3>
+          <div class="kv-list" id="backboneInfo">加载中...</div>
+        </div>
+        <div class="card compact">
+          <h3>实测训练 Loss &amp; Box IoU 曲线</h3>
+          <div id="lossChartWrap" class="chart-wrap">暂无训练日志</div>
+        </div>
+        <div class="card compact">
+          <h3>留出测试集评测汇总</h3>
+          <div id="evalSummaryWrap" class="kv-list">暂无评测结果</div>
+        </div>
+      </div>
+    </aside>
+  </main>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
