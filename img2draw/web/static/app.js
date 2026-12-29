@@ -487,13 +487,48 @@ $("btnGenPage").addEventListener("click", () => runGenerateAndPredict("page"));
 
 const dz = $("dropzone");
 $("fileInput").addEventListener("change", (e) => {
-  if (e.target.files && e.target.files[0]) runPredictFile(e.target.files[0]);
+  if (e.target.files && e.target.files[0]) {
+    runPredictFile(e.target.files[0]);
+    e.target.value = "";
+  }
 });
 dz.addEventListener("dragover", (e) => { e.preventDefault(); dz.classList.add("dragover"); });
 dz.addEventListener("dragleave", () => dz.classList.remove("dragover"));
 dz.addEventListener("drop", (e) => {
   e.preventDefault(); dz.classList.remove("dragover");
   if (e.dataTransfer.files && e.dataTransfer.files[0]) runPredictFile(e.dataTransfer.files[0]);
+});
+
+// Global clipboard image paste (Ctrl+V / Cmd+V anywhere on page — works on HTTP LAN IPs too!)
+window.addEventListener("paste", (e) => {
+  const cd = e.clipboardData || window.clipboardData;
+  if (!cd) return;
+  let imgFile = null;
+  if (cd.items) {
+    for (const item of cd.items) {
+      if (item.kind === "file" && item.type && item.type.startsWith("image/")) {
+        imgFile = item.getAsFile();
+        break;
+      }
+    }
+  }
+  if (!imgFile && cd.files && cd.files.length > 0) {
+    for (const f of cd.files) {
+      if (f.type && f.type.startsWith("image/")) {
+        imgFile = f;
+        break;
+      }
+    }
+  }
+  if (!imgFile) return;
+  e.preventDefault();
+  const ext = (imgFile.type && imgFile.type.split("/")[1]) ? imgFile.type.split("/")[1].replace("jpeg", "jpg") : "png";
+  const namedFile = new File([imgFile], `clipboard_${Date.now()}.${ext}`, {
+    type: imgFile.type || "image/png",
+  });
+  dz.classList.add("dragover");
+  setTimeout(() => dz.classList.remove("dragover"), 360);
+  runPredictFile(namedFile);
 });
 
 document.querySelectorAll(".tab-mini").forEach((btn) => {
