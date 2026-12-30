@@ -1,19 +1,30 @@
-"""Img2Draw V5 Real-Business + Rich Graphics & Markup Synthetic Dataset Generator (`896 x 896`).
+"""Img2Draw V7 Real-Photo-First + Blender Cycles 3D + Rich Graphics & Markup Dataset Generator.
 
-Synthesizes 6 authentic K-12 business scenarios matching `/mnt/cfs/theta/workers/lixumin/datasets/classify/imgs`
-with 0.00px exact synchronized trajectories for Printed Text + Handwritten Text + Geometry Diagrams +
-Function Graphs + Tables + Teacher/Student Markup Symbols (圈/划线/波浪线/指向箭头/对勾/错叉/大括号/涂改):
+Generates 93%+ realistic smartphone-captured document photos alongside 4% clean digital screenshots and
+3% wide/vocabulary stress samples with 0.00px exact synchronized trajectories for Printed Text +
+Handwritten Text + Geometry Diagrams + Function Graphs + Tables + Teacher/Student Markup Symbols:
 
-1. 26% `real_exam_question`   : Dense small-print K-12 exam questions (20-38 chars/line) + student handwriting + rich markups
-2. 22% `diagram_math_problem` : Geometry diagrams & Cartesian function/physics graphs + problem text + handwritten solution
-3. 16% `notebook_handwriting` : Lined homework notebook (blue rules + red margin) + dense handwriting + red teacher markups
-4. 14% `textbook_table_blank` : Textbook/workbook table (`<prim:poly>`+`<prim:line>`) + printed cells + handwritten fills + markups
-5. 12% `digital_screenshot`   : Clean App/Tablet screenshot (colored header, diagram, options, UI chrome, optional stylus marks)
-6. 10% `large_wide_and_vocab` : Giant/wide-span chars & long wavy/arrow spans + repeated-char stress + full 3,755 GB2312 booster
+Photo Realism Engine:
+- ~78% of real-photo scenes are re-textured directly onto pre-rendered Blender Cycles 3D GPU scenes
+  (`dewarp/synthetic_v1`: 87,205 real raytraced scenes across arch_bulge, perspective_tilt,
+  cross_fold_creases, stapled_corner_curl, book_gutter_wave, handheld_saddle_droop × 6 lighting modes
+  × 4 desk surfaces + 3D pens + under-sheets) with exact 0.00px BM alignment, zero old-text ghosting,
+  arbitrary orientation/aspect (portrait 3:4, 90°-rotated landscape 4:3, square 1:1, wide 16:9, close-up),
+  and exact visible-UV safe layout boxes.
+- ~22% of real-photo scenes use upgraded physically based linear-light procedural optics: wood/fabric/
+  plaid/grid-mat desks, soft-shaded edge finger/thumb/pen occluders (zero overlap with GT ink),
+  multi-shape irregular cast shadows, 3D paper fold creases, fiber grain, faint diagonal watermarks,
+  reverse-side bleed-through, edge DoF blur, chromatic aberration, CMOS grain, and JPEG compression.
+- 5% `screen_photo`: authentic smartphone photographing a laptop/tablet monitor (bezel, taskbar, LCD Moire,
+  cool cast, bloom, perspective tilt).
 
-Every real-photo sample passes through `Invertible3DPhotoWarp` (book-spine curl + paper wave + 3D perspective)
-warping RGB, ink mask, AND every ground-truth stroke coordinate `(x, y)` identically (0.00px alignment!),
-followed by reverse-side bleed-through, fluorescent highlighter, desk edge, cast shadows, DoF blur, and JPEG!
+Real-Business Layout Realism:
+- Aspect ratio distribution directly calibrated to real `classify/imgs` photos (~48% portrait 3:4,
+  ~30% landscape 4:3, ~10% square, ~7% wide 16:9, ~5% tall phone) — ZERO forced square letterbox!
+- Authentic K-12 exam layouts: exam headers/footers, side-by-side text + right-aligned geometry/function
+  diagrams, printed fill-in-the-blank underlines with handwritten answers right on top, 2D stacked
+  fractions, mixed student/teacher pen colors (faint graphite pencil + blue/black + red corrections),
+  natural handwriting baseline slope, denser 55-85% vertical page fill, and full 42,248+ K-12 corpus!
 """
 from __future__ import annotations
 
@@ -34,6 +45,7 @@ except ImportError:
     cv2 = None
 
 from ..config import MODALITY_TO_ID, PROJECT_ROOT, Pen3DConfig
+from .blender_retexture import DEFAULT_DEWARP_ROOT, PreparedBlenderScene, get_blender_scene_pool
 from .corpus import (
     GB2312_L1_POOL,
     MARGIN_ANNOTATIONS,
@@ -66,9 +78,10 @@ from .photo_effects import (
     Invertible3DPhotoWarp,
     apply_camera_optics,
     apply_desk_or_ui_border,
+    apply_edge_finger_or_pen_occluder,
+    apply_faint_exam_watermark,
     apply_highlighter_streaks,
     apply_real_paper_bleed_through,
-    letterbox_embed_into_square,
 )
 from .printed_strokes import get_printed_compiler
 
@@ -88,31 +101,129 @@ from engine.stroke_lib import get_stroke_library  # noqa: E402
 
 
 BG_THEMES: list[dict[str, Any]] = [
-    {"name": "white_exam", "bg": (246, 246, 244), "dark": False, "weight": 0.28},
-    {"name": "warm_paper", "bg": (242, 236, 222), "dark": False, "weight": 0.22},
-    {"name": "cool_exam", "bg": (232, 237, 244), "dark": False, "weight": 0.20},
-    {"name": "dim_photo", "bg": (212, 208, 200), "dark": False, "weight": 0.14},
-    {"name": "cream_book", "bg": (246, 241, 226), "dark": False, "weight": 0.10},
-    {"name": "tablet_dark", "bg": (26, 30, 38), "dark": True, "weight": 0.06},
+    {"name": "white_exam", "bg": (244, 244, 241), "dark": False, "weight": 0.28},
+    {"name": "warm_paper", "bg": (239, 232, 217), "dark": False, "weight": 0.24},
+    {"name": "cool_exam", "bg": (230, 236, 243), "dark": False, "weight": 0.20},
+    {"name": "dim_photo", "bg": (214, 210, 202), "dark": False, "weight": 0.16},
+    {"name": "cream_book", "bg": (244, 238, 222), "dark": False, "weight": 0.10},
+    {"name": "tablet_dark", "bg": (26, 30, 38), "dark": True, "weight": 0.02},
 ]
 
 
-def _sample_bg_theme(rng: random.Random, *, allow_dark: bool = True) -> dict[str, Any]:
+def _sample_bg_theme(rng: random.Random, *, allow_dark: bool = False) -> dict[str, Any]:
     pool = BG_THEMES if allow_dark else [t for t in BG_THEMES if not t["dark"]]
     weights = [float(t["weight"]) for t in pool]
     return rng.choices(pool, weights=weights, k=1)[0]
 
-PRINTED_COLORS_LIGHT = [(26, 28, 34), (38, 42, 50), (52, 56, 66)]
+
+PRINTED_COLORS_LIGHT = [(24, 26, 32), (34, 38, 46), (48, 52, 62), (62, 66, 74)]
 PRINTED_COLORS_DARK = [(232, 236, 244), (214, 222, 235)]
 HEADER_ACCENT_COLORS = [(34, 72, 178), (186, 48, 42), (24, 118, 86), (112, 52, 168)]
 MARKUP_RED_COLORS = [(208, 38, 36), (186, 32, 46), (222, 56, 44)]
 MARKUP_BLUE_COLORS = [(26, 78, 178), (32, 98, 198)]
 MARKUP_DARK_COLORS = [(32, 36, 44), (62, 66, 74)]
-HW_PENS_LIGHT = ["gel_black", "gel_blue", "fountain_black", "ballpoint_blue", "gel_red", "pencil_gray"]
+GRAPHITE_PENCIL_COLORS = ["#52565e", "#60646c", "#6c7078", "#484c54"]
+HW_PENS_WEIGHTED: list[tuple[str, float]] = [
+    ("gel_black", 0.28),
+    ("gel_blue", 0.22),
+    ("pencil_gray", 0.22),
+    ("ballpoint_blue", 0.12),
+    ("fountain_black", 0.08),
+    ("gel_red", 0.08),
+]
 HW_COLORS_DARK = ["#f1f5f9", "#60a5fa", "#fbbf24", "#f87171"]
 HAND_PROFILES = ["student_neat", "student_fast", "teacher_red", "pencil_sketch"] + [
     f"hand_{k}" for k in ("neat", "neatest", "neat_round", "neat_slant", "neat_slim", "cursive", "hurried", "upright")
 ]
+
+EXAM_HEADERS: list[str] = [
+    "八年级数学期末复习卷（一）",
+    "高途 · 悉之AI学  专题精练",
+    "2026学年九年级物理巩固练习",
+    "初二数学同步训练  第2页 共4页",
+    "高中数学必修一  函数与方程",
+    "七年级下册语文阅读专项练习",
+    "中考真题精选 · 几何综合突破",
+    "单元测试卷  姓名：____ 得分：____",
+]
+
+FILL_IN_BLANK_ITEMS: list[tuple[str, str, str]] = [
+    ("1. 若 2x - 5 = 7，则 x = ", "6", " 。"),
+    ("2. 三角形内角和等于 ", "180°", " 。"),
+    ("3. 已知反比例函数 y=k/x 过(2,3)，则 k = ", "6", " 。"),
+    ("4. 分解因式：x² - 9 = ", "(x+3)(x-3)", " 。"),
+    ("5. 在△ABC中，AB=AC，∠A=40°，则∠B = ", "70°", " 。"),
+    ("6. 声音在空气中的传播速度约为 ", "340m/s", " 。"),
+    ("7. 实验室制取二氧化碳常用大理石和 ", "稀盐酸", " 反应。"),
+    ("8. 若 a + b = 5，ab = 6，则 a² + b² = ", "13", " 。"),
+    ("9. 一次函数 y = 2x - 4 与x轴交点为 ", "(2,0)", " 。"),
+    ("10. 我国历史上第一个统一的多民族国家是 ", "秦朝", " 。"),
+    ("11. He has ", "lived", " in Beijing for five years."),
+    ("12. The book is so ", "interesting", " that I love it."),
+]
+
+
+def _sample_hw_pen(
+    rng: random.Random,
+    *,
+    width_px: float,
+    is_dark: bool = False,
+    force_pencil_prob: float = 0.0,
+) -> PenPresetConfig:
+    if is_dark:
+        pid = rng.choice(["gel_black", "gel_blue", "fountain_black"])
+        return resolve_pen_preset(pid, color_override=rng.choice(HW_COLORS_DARK), width_override_px=width_px)
+    if force_pencil_prob > 0.0 and rng.random() < force_pencil_prob:
+        pid = "pencil_gray"
+    else:
+        pids = [p for p, _ in HW_PENS_WEIGHTED]
+        ws = [w for _, w in HW_PENS_WEIGHTED]
+        pid = rng.choices(pids, weights=ws, k=1)[0]
+    col_ov = rng.choice(GRAPHITE_PENCIL_COLORS) if pid == "pencil_gray" else None
+    w_adj = width_px * rng.uniform(0.78, 0.96) if pid == "pencil_gray" else width_px
+    return resolve_pen_preset(pid, color_override=col_ov, width_override_px=max(1.25, w_adj))
+
+
+def _sample_native_resolution(kind: str, rng: random.Random) -> tuple[int, int]:
+    """Sample 32px-aligned `(W, H)` calibrated to real `classify/imgs` aspect ratios (~48% 3:4 portrait,
+    ~30% 4:3 landscape, ~10% square, ~7% wide 16:9, ~5% tall phone).
+    """
+    if kind == "digital_screenshot":
+        return rng.choices(
+            [(1120, 512), (640, 1024), (1024, 768), (896, 896), (1152, 640)],
+            weights=[0.30, 0.30, 0.16, 0.12, 0.12],
+            k=1,
+        )[0]
+    if kind == "screen_photo":
+        return rng.choices(
+            [(768, 1024), (1024, 768), (704, 960), (960, 704), (1152, 640)],
+            weights=[0.32, 0.30, 0.14, 0.14, 0.10],
+            k=1,
+        )[0]
+    if kind == "textbook_table_blank":
+        return rng.choices(
+            [(1024, 768), (960, 704), (768, 1024), (896, 896), (768, 576)],
+            weights=[0.34, 0.16, 0.28, 0.12, 0.10],
+            k=1,
+        )[0]
+    if kind == "notebook_handwriting":
+        return rng.choices(
+            [(768, 1024), (1024, 768), (704, 960), (896, 896), (768, 576)],
+            weights=[0.38, 0.30, 0.14, 0.10, 0.08],
+            k=1,
+        )[0]
+    if kind == "large_wide_and_vocab":
+        return rng.choices(
+            [(1024, 512), (1024, 768), (896, 896), (768, 1024), (1152, 640)],
+            weights=[0.24, 0.24, 0.22, 0.18, 0.12],
+            k=1,
+        )[0]
+    # Main real-photo exam / diagram / English / cluttered multi-Q regimes -> match `classify/imgs`!
+    return rng.choices(
+        [(768, 1024), (704, 960), (1024, 768), (960, 704), (768, 576), (896, 896), (1152, 640), (640, 1024)],
+        weights=[0.34, 0.16, 0.18, 0.08, 0.06, 0.08, 0.05, 0.05],
+        k=1,
+    )[0]
 
 
 def _clean_2d_stroke(pts_2d: list[tuple[float, float]], eps: float = 0.25) -> list[tuple[float, float]]:
@@ -144,11 +255,11 @@ def _render_handwritten_char(
     if not glyph.strokes:
         return None
 
-    scale = font_size_px * profile.scale_mult * rng.uniform(0.93, 1.07)
-    aspect = aspect_override if aspect_override is not None else rng.uniform(0.93, 1.07)
-    slant_rad = math.radians(profile.slant_deg + rng.uniform(-2.5, 2.5))
+    scale = font_size_px * profile.scale_mult * rng.uniform(0.92, 1.08)
+    aspect = aspect_override if aspect_override is not None else rng.uniform(0.92, 1.08)
+    slant_rad = math.radians(profile.slant_deg + rng.uniform(-3.0, 3.0))
     shear = math.tan(slant_rad)
-    bob_y = rng.uniform(-0.04, 0.04) * font_size_px
+    bob_y = rng.uniform(-0.05, 0.05) * font_size_px
 
     top_y = baseline_y - 0.80 * scale + bob_y
     strokes_out: list[dict[str, Any]] = []
@@ -224,13 +335,13 @@ def _composite_alpha_rgb(
     cw, ch = min(gw - sx0, W - dx0), min(gh - sy0, H - dy0)
     if cw <= 0 or ch <= 0:
         return
-    a = (alpha_u8[sy0:sy0 + ch, sx0:sx0 + cw].astype(np.float32) / 255.0)[..., None]
+    a = (alpha_u8[sy0 : sy0 + ch, sx0 : sx0 + cw].astype(np.float32) / 255.0)[..., None]
     col = np.array(color_rgb, dtype=np.float32)[None, None, :]
-    roi = canvas_f32[dy0:dy0 + ch, dx0:dx0 + cw]
+    roi = canvas_f32[dy0 : dy0 + ch, dx0 : dx0 + cw]
     if is_dark_bg:
-        canvas_f32[dy0:dy0 + ch, dx0:dx0 + cw] = roi * (1.0 - a) + col * a
+        canvas_f32[dy0 : dy0 + ch, dx0 : dx0 + cw] = roi * (1.0 - a) + col * a
     else:
-        canvas_f32[dy0:dy0 + ch, dx0:dx0 + cw] = roi * (1.0 - a) + (col * (roi / 255.0) * 0.25 + col * 0.75) * a
+        canvas_f32[dy0 : dy0 + ch, dx0 : dx0 + cw] = roi * (1.0 - a) + (col * (roi / 255.0) * 0.25 + col * 0.75) * a
 
 
 def _draw_graphic_strokes_aa(
@@ -241,7 +352,7 @@ def _draw_graphic_strokes_aa(
     is_dark_bg: bool,
     opacity: float = 0.92,
 ) -> None:
-    """Fast, razor-sharp antialiased rasterization of geometry, function curves, tables, and markups."""
+    """Fast antialiased rasterization of geometry, function curves, tables, and markups."""
     H, W = ink_mask_u8.shape
     alpha_buf = np.zeros((H, W), dtype=np.uint8)
     if cv2 is not None:
@@ -291,9 +402,13 @@ def _draw_text_span_onto_canvas(
     rng: random.Random,
     t_cur: float,
     aspect_override: float | None = None,
+    y_bounds: tuple[float, float] | None = None,
+    hw_slope: float = 0.0,
 ) -> tuple[list[dict[str, Any]], float, float, int]:
-    """Render one horizontal text span (printed or handwritten) and return `(raw_tokens, end_x, end_t_ms, consumed_chars)`."""
+    """Render one horizontal text span (printed or handwritten) with optional natural handwriting slope."""
     H, W = alpha_printed.shape
+    y_lo_lim = float(y_bounds[0]) if y_bounds is not None else 2.0
+    y_hi_lim = float(y_bounds[1]) if y_bounds is not None else (H - 4.0)
     x_cur = float(x_start)
     out_tokens: list[dict[str, Any]] = []
     printed_top_y = baseline_y - font_size * 0.88
@@ -316,7 +431,7 @@ def _draw_text_span_onto_canvas(
                 consumed = idx_ch + 1
                 continue
             bx1, by1, bx2, by2 = res["bbox_px"]
-            if bx2 > max_x or by2 > H - 4 or by1 < 2 or bx1 < 2:
+            if bx2 > max_x or by2 > y_hi_lim or by1 < y_lo_lim or bx1 < 2:
                 if bx2 > max_x:
                     break
                 consumed = idx_ch + 1
@@ -328,9 +443,9 @@ def _draw_text_span_onto_canvas(
             dy0, dx0 = max(0, py0), max(0, px0)
             ch_h, ch_w = min(ga.shape[0] - sy0, H - dy0), min(ga.shape[1] - sx0, W - dx0)
             if ch_h > 0 and ch_w > 0:
-                alpha_printed[dy0:dy0 + ch_h, dx0:dx0 + ch_w] = np.maximum(
-                    alpha_printed[dy0:dy0 + ch_h, dx0:dx0 + ch_w],
-                    ga[sy0:sy0 + ch_h, sx0:sx0 + ch_w],
+                alpha_printed[dy0 : dy0 + ch_h, dx0 : dx0 + ch_w] = np.maximum(
+                    alpha_printed[dy0 : dy0 + ch_h, dx0 : dx0 + ch_w],
+                    ga[sy0 : sy0 + ch_h, sx0 : sx0 + ch_w],
                 )
             out_tokens.append({
                 "char": ch,
@@ -345,8 +460,9 @@ def _draw_text_span_onto_canvas(
             x_cur += res["advance_px"] + rng.uniform(0.0, font_size * 0.04)
             consumed = idx_ch + 1
         else:
+            local_by = baseline_y + hw_slope * (x_cur - x_start)
             res = _render_handwritten_char(
-                ch, x_cur, baseline_y, font_size * rng.uniform(0.95, 1.07),
+                ch, x_cur, local_by, font_size * rng.uniform(0.94, 1.08),
                 hw_profile, hw_pen, rng, t_cur, aspect_override=aspect_override,
             )
             if res is None or not res["strokes"]:
@@ -354,7 +470,7 @@ def _draw_text_span_onto_canvas(
                 consumed = idx_ch + 1
                 continue
             bx1, by1, bx2, by2 = res["bbox_px"]
-            if bx2 > max_x or by2 > H - 4 or by1 < 2 or bx1 < 2:
+            if bx2 > max_x or by2 > y_hi_lim or by1 < y_lo_lim or bx1 < 2:
                 if bx2 > max_x:
                     break
                 consumed = idx_ch + 1
@@ -421,11 +537,12 @@ def _draw_wrapped_text_paragraph(
     rng: random.Random,
     t_cur: float,
     max_wrap_lines: int = 3,
+    y_bounds: tuple[float, float] | None = None,
 ) -> tuple[list[list[dict[str, Any]]], float, float]:
-    """Render a logical line with exact automatic line-wrapping so exam stems never clip mid-sentence."""
     rem = text
     drawn_lines: list[list[dict[str, Any]]] = []
     wraps = 0
+    hw_slope = rng.uniform(-0.022, 0.022) if modality == "handwritten" else 0.0
     while rem and y_cur <= y_max and wraps < max_wrap_lines:
         toks, _, t_cur, consumed = _draw_text_span_onto_canvas(
             text=rem,
@@ -445,6 +562,8 @@ def _draw_wrapped_text_paragraph(
             is_dark=is_dark,
             rng=rng,
             t_cur=t_cur,
+            y_bounds=y_bounds,
+            hw_slope=hw_slope,
         )
         if toks:
             drawn_lines.append(toks)
@@ -454,6 +573,87 @@ def _draw_wrapped_text_paragraph(
             break
         rem = rem[consumed:].lstrip()
     return drawn_lines, y_cur, t_cur
+
+
+def _draw_fill_in_blank_line(
+    *,
+    prefix: str,
+    answer: str,
+    suffix: str,
+    x_start: float,
+    baseline_y: float,
+    max_x: float,
+    font_size: float,
+    printed_font: str,
+    printed_col: tuple[int, int, int],
+    hw_profile: str,
+    hw_pen: PenPresetConfig,
+    canvas: np.ndarray,
+    alpha_printed: np.ndarray,
+    alpha_graphics: np.ndarray,
+    hw_batches: dict[str, tuple[PenPresetConfig, list[StrokeTrajectory]]],
+    printed_compiler: Any,
+    is_dark: bool,
+    rng: random.Random,
+    t_cur: float,
+    y_bounds: tuple[float, float] | None = None,
+) -> tuple[list[dict[str, Any]], float]:
+    """Render an authentic printed fill-in-the-blank underline with handwritten student answer right on top!"""
+    out_toks: list[dict[str, Any]] = []
+    t_pre, x_cur, t_cur, _ = _draw_text_span_onto_canvas(
+        text=prefix, modality="printed", x_start=x_start, baseline_y=baseline_y,
+        max_x=max_x - font_size * 4.0, font_size=font_size, printed_font=printed_font, printed_col=printed_col,
+        hw_profile=hw_profile, hw_pen=hw_pen, canvas=canvas, alpha_printed=alpha_printed,
+        hw_batches=hw_batches, printed_compiler=printed_compiler, is_dark=is_dark, rng=rng, t_cur=t_cur,
+        y_bounds=y_bounds,
+    )
+    out_toks.extend(t_pre)
+    blank_x0 = x_cur + 4.0
+    ans_fs = font_size * rng.uniform(1.02, 1.20)
+    t_ans, x_ans_end, t_cur, _ = _draw_text_span_onto_canvas(
+        text=answer, modality="handwritten", x_start=blank_x0 + 6.0, baseline_y=baseline_y - 2.0,
+        max_x=max_x - font_size * 1.4, font_size=ans_fs, printed_font=printed_font, printed_col=printed_col,
+        hw_profile=hw_profile, hw_pen=hw_pen, canvas=canvas, alpha_printed=alpha_printed,
+        hw_batches=hw_batches, printed_compiler=printed_compiler, is_dark=is_dark, rng=rng, t_cur=t_cur,
+        y_bounds=y_bounds,
+    )
+    blank_x1 = min(max_x - font_size * 0.8, max(x_ans_end + 10.0, blank_x0 + font_size * 2.6))
+    if blank_x1 > blank_x0 + 18.0:
+        ul_y = baseline_y + 3.0
+        pts = [
+            [round(blank_x0 + (blank_x1 - blank_x0) * (i / 11.0), 2), round(ul_y, 2), 0.86, round(t_cur + i * 7.0, 1)]
+            for i in range(12)
+        ]
+        st = {
+            "pen_state": "down",
+            "base_width_px": round(max(1.2, font_size * 0.06), 2),
+            "start_time_ms": pts[0][3],
+            "end_time_ms": pts[-1][3],
+            "points": pts,
+        }
+        _draw_graphic_strokes_aa(canvas, alpha_graphics, [st], printed_col, is_dark)
+        out_toks.append({
+            "char": "<prim:line>",
+            "is_ink": 1.0,
+            "modality": "symbol",
+            "modality_id": MODALITY_TO_ID["symbol"],
+            "bbox_px": (blank_x0, ul_y - 2.0, blank_x1, ul_y + 2.0),
+            "strokes": [st],
+            "color_hex": "#{:02x}{:02x}{:02x}".format(*printed_col),
+        })
+        t_cur = pts[-1][3] + 24.0
+    out_toks.extend(t_ans)
+    x_cur = blank_x1 + 5.0
+    if suffix and x_cur < max_x - font_size * 0.8:
+        t_suf, _, t_cur, _ = _draw_text_span_onto_canvas(
+            text=suffix, modality="printed", x_start=x_cur, baseline_y=baseline_y,
+            max_x=max_x, font_size=font_size, printed_font=printed_font, printed_col=printed_col,
+            hw_profile=hw_profile, hw_pen=hw_pen, canvas=canvas, alpha_printed=alpha_printed,
+            hw_batches=hw_batches, printed_compiler=printed_compiler, is_dark=is_dark, rng=rng, t_cur=t_cur,
+            y_bounds=y_bounds,
+        )
+        out_toks.extend(t_suf)
+    return out_toks, t_cur
 
 
 def _draw_2d_fraction_line(
@@ -479,16 +679,16 @@ def _draw_2d_fraction_line(
     is_dark: bool,
     rng: random.Random,
     t_cur: float,
+    y_bounds: tuple[float, float] | None = None,
 ) -> tuple[list[dict[str, Any]], float]:
-    """Render an authentic 2D stacked math fraction (`prefix + num/den + suffix`) with exact trajectories:
-    emits `prefix` -> numerator -> horizontal fraction bar `<prim:line>` -> denominator -> `suffix`!
-    """
+    """Render an authentic 2D stacked math fraction (`prefix + num/den + suffix`) with exact trajectories."""
     out_toks: list[dict[str, Any]] = []
     t_pre, x_cur, t_cur, _ = _draw_text_span_onto_canvas(
         text=prefix, modality=modality, x_start=x_start, baseline_y=baseline_y,
         max_x=max_x - font_size * 3.0, font_size=font_size, printed_font=printed_font, printed_col=printed_col,
         hw_profile=hw_profile, hw_pen=hw_pen, canvas=canvas, alpha_printed=alpha_printed,
         hw_batches=hw_batches, printed_compiler=printed_compiler, is_dark=is_dark, rng=rng, t_cur=t_cur,
+        y_bounds=y_bounds,
     )
     out_toks.extend(t_pre)
     x_cur += font_size * 0.18
@@ -501,12 +701,14 @@ def _draw_2d_fraction_line(
         max_x=max_x - font_size * 1.2, font_size=sub_fs, printed_font=printed_font, printed_col=printed_col,
         hw_profile=hw_profile, hw_pen=hw_pen, canvas=canvas, alpha_printed=alpha_printed,
         hw_batches=hw_batches, printed_compiler=printed_compiler, is_dark=is_dark, rng=rng, t_cur=t_cur,
+        y_bounds=y_bounds,
     )
     t_den, x_den_end, t_cur, _ = _draw_text_span_onto_canvas(
         text=den, modality=modality, x_start=x_frac0 + 4.0, baseline_y=bar_y + sub_fs * 1.05,
         max_x=max_x - font_size * 1.2, font_size=sub_fs, printed_font=printed_font, printed_col=printed_col,
         hw_profile=hw_profile, hw_pen=hw_pen, canvas=canvas, alpha_printed=alpha_printed,
         hw_batches=hw_batches, printed_compiler=printed_compiler, is_dark=is_dark, rng=rng, t_cur=t_cur,
+        y_bounds=y_bounds,
     )
     bar_x2 = max(x_num_end, x_den_end, x_frac0 + font_size * 0.9) + 4.0
     if t_num and t_den and bar_x2 < max_x:
@@ -546,6 +748,7 @@ def _draw_2d_fraction_line(
             max_x=max_x, font_size=font_size, printed_font=printed_font, printed_col=printed_col,
             hw_profile=hw_profile, hw_pen=hw_pen, canvas=canvas, alpha_printed=alpha_printed,
             hw_batches=hw_batches, printed_compiler=printed_compiler, is_dark=is_dark, rng=rng, t_cur=t_cur,
+            y_bounds=y_bounds,
         )
         out_toks.extend(t_suf)
     return out_toks, t_cur
@@ -579,25 +782,33 @@ def _graphic_token_to_raw(g: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-# Worker-local state for fast multiprocessing dataset generation
 _WORKER_GEN: SyntheticDatasetGenerator | None = None
 _WORKER_OUT_DIR: Path | None = None
 
 
-def _init_worker(out_dir_str: str, canvas_size: int, pen3d_points: int, arcsinh_tau: float) -> None:
+def _init_worker(
+    out_dir_str: str,
+    canvas_size: int,
+    pen3d_points: int,
+    arcsinh_tau: float,
+    blender_ratio: float,
+    dewarp_root: str,
+) -> None:
     global _WORKER_GEN, _WORKER_OUT_DIR
     _WORKER_OUT_DIR = Path(out_dir_str)
     _WORKER_GEN = SyntheticDatasetGenerator(
         roi_width=canvas_size,
         roi_height=canvas_size,
         pen3d_cfg=Pen3DConfig(num_points=pen3d_points, arcsinh_tau=arcsinh_tau),
+        blender_photo_ratio=blender_ratio,
+        dewarp_root=dewarp_root,
     )
 
 
 def _worker_generate_one(task: tuple[str, int, int]) -> dict[str, Any] | None:
     split, idx, seed = task
     assert _WORKER_GEN is not None and _WORKER_OUT_DIR is not None
-    sample = _WORKER_GEN.generate_full_image_sample(seed=seed)
+    sample = _WORKER_GEN.generate_full_image_sample(seed=seed, split=split)
     tokens = sample["tokens"]
     if not tokens or sum(1 for t in tokens if t["is_ink"] > 0.5) == 0:
         return None
@@ -622,6 +833,8 @@ def _worker_generate_one(task: tuple[str, int, int]) -> dict[str, Any] | None:
     return {
         "id": sid,
         "kind": sample["kind"],
+        "render_backend": sample.get("render_backend", "procedural_photo"),
+        "blender_mode": sample.get("blender_mode"),
         "image": img_rel,
         "target": tgt_rel,
         "text": sample["text"],
@@ -634,20 +847,30 @@ def _worker_generate_one(task: tuple[str, int, int]) -> dict[str, Any] | None:
 
 
 class SyntheticDatasetGenerator:
-    """V6 Universal Real-Business Sim2Real + Multi-Aspect Letterbox + 42k K-12 + Rich Graphics/Markup (`1024 x 1024`)."""
+    """V7 Real-Photo-First + Blender Cycles 3D Re-Texturing + Native Multi-Resolution Dataset Generator."""
 
     def __init__(
         self,
         roi_width: int = 1024,
         roi_height: int = 1024,
         pen3d_cfg: Pen3DConfig | None = None,
+        *,
+        blender_photo_ratio: float = 0.78,
+        dewarp_root: str | Path = DEFAULT_DEWARP_ROOT,
     ) -> None:
         self.roi_width = roi_width
         self.roi_height = roi_height
         self.pen3d_cfg = pen3d_cfg or Pen3DConfig()
+        self.blender_photo_ratio = float(np.clip(blender_photo_ratio, 0.0, 1.0))
+        self.dewarp_root = Path(dewarp_root)
         self.printed_compiler = get_printed_compiler()
         self.cjk_fonts = self.printed_compiler.get_cjk_font_names()
         self.en_fonts = self.printed_compiler.get_english_font_names()
+
+    def _get_blender_pool(self, split: str = "train"):
+        if self.blender_photo_ratio <= 0.0:
+            return None
+        return get_blender_scene_pool(root=self.dewarp_root, split=split)
 
     def _finalize_and_warp(
         self,
@@ -661,19 +884,26 @@ class SyntheticDatasetGenerator:
         theme: dict[str, Any],
         kind: str,
         is_screenshot: bool,
+        is_screen_photo: bool,
         warp_strength: float,
         rng: random.Random,
         seed: int,
         border_mode: str | None = None,
-        out_canvas_size: int | None = None,
+        blender_scene: PreparedBlenderScene | None = None,
+        add_watermark: bool = False,
     ) -> dict[str, Any]:
-        """Composite handwriting SDF brush + highlighter + bleed-through + desk/mobile/UI border +
-        EXACT 0.00px Invertible 3D Warp + Camera Optics + EXACT Arbitrary-Aspect Letterbox Embed!
+        """Composite handwriting SDF brush + highlighter + bleed-through + optional watermark, then render via
+        EITHER exact Blender Cycles 3D Re-Texturing OR linear-light procedural real-photo optics!
         """
         H, W = alpha_printed.shape
-        out_size = int(out_canvas_size or max(self.roi_width, W, H))
-        is_dark = bool(theme["dark"])
+        is_dark = bool(theme["dark"]) and (blender_scene is None)
         alpha_hw = np.zeros((H, W), dtype=np.uint8)
+
+        # 0. Optional ultra-faint diagonal exam paper watermark (under ink, non-target)
+        if add_watermark and not is_dark and not is_screenshot:
+            wm_font_name = self.cjk_fonts[0] if self.cjk_fonts else None
+            wm_font_path = self.printed_compiler.fonts.get(wm_font_name) if wm_font_name else None
+            canvas = apply_faint_exam_watermark(canvas, rng, font_path=wm_font_path, is_dark_bg=is_dark)
 
         # 1. Highlighter streaks beneath ink
         if highlighter_spans and not is_dark:
@@ -694,27 +924,55 @@ class SyntheticDatasetGenerator:
 
         ink_mask = np.maximum(np.maximum(alpha_printed, alpha_hw), alpha_graphics)
 
-        # 3. Real thin-paper reverse-side bleed-through (photo mode)
-        if not is_screenshot and not is_dark:
-            canvas = apply_real_paper_bleed_through(canvas, alpha_printed, rng, is_dark_bg=is_dark)
+        # 3. Thin exam-paper reverse-side bleed-through (in flat space so it bends with 3D paper creases!)
+        if not is_screenshot and not is_screen_photo and not is_dark:
+            bleed_src = np.maximum(alpha_printed, alpha_graphics)
+            canvas = apply_real_paper_bleed_through(canvas, bleed_src, rng, is_dark_bg=is_dark, prob=0.58)
 
-        # 4. Outer desk / stationery / mobile PDF / App-UI framing
-        b_mode = border_mode or ("screenshot" if is_screenshot else "photo")
-        canvas = apply_desk_or_ui_border(canvas, rng, mode=b_mode)
+        # 4. Choose render backend: Blender Cycles 3D Re-Texturing OR Upgraded Procedural Optics!
+        if blender_scene is not None:
+            flat_u8 = np.clip(canvas, 0, 255).astype(np.uint8)
+            img_optics, final_mask_u8 = blender_scene.composite_flat_page(flat_u8, ink_mask, rng)
+            final_rgb_u8 = np.asarray(img_optics, dtype=np.uint8)
+            # 16% chance: add a clean margin finger/thumb or pen-tip resting strictly outside GT ink!
+            if rng.random() < 0.16:
+                final_rgb_u8 = apply_edge_finger_or_pen_occluder(final_rgb_u8, final_mask_u8, rng)
+            render_backend = "blender_3d"
+            blender_mode = blender_scene.mode
+            theme_name = f"blender_{blender_scene.photo_mode}"
 
-        canvas_u8 = np.clip(canvas, 0, 255).astype(np.uint8)
+            def _map_pts(xy_np: np.ndarray) -> np.ndarray:
+                return blender_scene.forward_points(xy_np, W, H)
+        else:
+            b_mode = border_mode or ("screen_photo" if is_screen_photo else ("screenshot" if is_screenshot else "photo"))
+            canvas = apply_desk_or_ui_border(canvas, rng, mode=b_mode)
+            canvas_u8 = np.clip(canvas, 0, 255).astype(np.uint8)
+            border_rgb = (
+                (18, 20, 26)
+                if (is_dark or is_screen_photo)
+                else rng.choice([(82, 64, 48), (118, 92, 68), (146, 140, 132), theme["bg"]])
+            )
+            warper = Invertible3DPhotoWarp(W, H, rng, strength=0.0 if is_screenshot else warp_strength)
+            warped_rgb, final_mask_u8 = warper.warp_images(canvas_u8, ink_mask, border_rgb=border_rgb)
+            # 24% chance on procedural real photos: add soft-shaded finger/thumb or pen resting on empty edge!
+            if not is_screenshot and not is_screen_photo and rng.random() < 0.24:
+                warped_rgb = apply_edge_finger_or_pen_occluder(warped_rgb, final_mask_u8, rng)
+            img_optics = apply_camera_optics(
+                warped_rgb,
+                rng,
+                is_dark_bg=is_dark,
+                is_screenshot=is_screenshot,
+                is_screen_photo=is_screen_photo,
+            )
+            final_rgb_u8 = np.asarray(img_optics, dtype=np.uint8)
+            render_backend = "screen_photo" if is_screen_photo else ("screenshot" if is_screenshot else "procedural_photo")
+            blender_mode = None
+            theme_name = theme["name"]
 
-        # 5. EXACT Invertible 3D Book-Spine Curl + Paper Wave + Camera Perspective Homography!
-        border_rgb = (18, 20, 26) if is_dark else rng.choice([(82, 64, 48), (118, 92, 68), (146, 140, 132), theme["bg"]])
-        warper = Invertible3DPhotoWarp(W, H, rng, strength=0.0 if is_screenshot else warp_strength)
-        warped_rgb, warped_mask = warper.warp_images(canvas_u8, ink_mask, border_rgb=border_rgb)
+            def _map_pts(xy_np: np.ndarray) -> np.ndarray:
+                return warper.forward_points(xy_np)
 
-        # 6. Realistic camera optics directly at NATIVE `(W, H)` resolution (ZERO forced square letterbox padding!)
-        img_optics = apply_camera_optics(warped_rgb, rng, is_dark_bg=is_dark, is_screenshot=is_screenshot)
-        final_rgb_u8 = np.asarray(img_optics, dtype=np.uint8)
-        final_mask_u8 = warped_mask
-
-        # Transform EVERY stroke point through EXACT forward 3D warp in native `(W, H)` -> 0.00px alignment!
+        # 5. Transform EVERY stroke point through EXACT forward map -> 0.00px alignment!
         final_tokens: list[dict[str, Any]] = []
         all_strokes_export: list[dict[str, Any]] = []
         empty_pen3d = np.zeros((self.pen3d_cfg.num_points, 4), dtype=np.float32)
@@ -739,12 +997,14 @@ class SyntheticDatasetGenerator:
 
             warped_sts: list[dict[str, Any]] = []
             in_bounds = False
+            xs_c: list[float] = []
+            ys_c: list[float] = []
             for st in tok["strokes"]:
                 pts = st["points"]
                 if len(pts) < 2:
                     continue
                 xy = np.array([[p[0], p[1]] for p in pts], dtype=np.float32)
-                wxy = warper.forward_points(xy)
+                wxy = _map_pts(xy)
                 new_pts = []
                 for k_p in range(len(pts)):
                     wx, wy = float(wxy[k_p, 0]), float(wxy[k_p, 1])
@@ -752,6 +1012,8 @@ class SyntheticDatasetGenerator:
                         in_bounds = True
                     fx = float(np.clip(wx, 1.0, W - 1.0))
                     fy = float(np.clip(wy, 1.0, H - 1.0))
+                    xs_c.append(fx)
+                    ys_c.append(fy)
                     new_pts.append([round(fx, 2), round(fy, 2), pts[k_p][2], pts[k_p][3]])
                 warped_sts.append({
                     "pen_state": st.get("pen_state", "down"),
@@ -763,6 +1025,13 @@ class SyntheticDatasetGenerator:
 
             if not warped_sts or not in_bounds:
                 continue
+
+            # Extra safety on Blender scenes: skip any stray markup stroke whose center fell off the paper sheet!
+            if blender_scene is not None and xs_c:
+                mx_i = int(np.clip(round(float(np.mean(xs_c))), 0, W - 1))
+                my_i = int(np.clip(round(float(np.mean(ys_c))), 0, H - 1))
+                if blender_scene.fg_mask[my_i, mx_i] < 0.45:
+                    continue
 
             center_norm, pen3d = encode_char_strokes_to_center_pen3d(warped_sts, W, H, self.pen3d_cfg)
             last_valid_center = [round(center_norm[0], 5), round(center_norm[1], 5)]
@@ -800,12 +1069,14 @@ class SyntheticDatasetGenerator:
             "width": W,
             "height": H,
             "kind": kind,
+            "render_backend": render_backend,
+            "blender_mode": blender_mode,
             "ink_mask": final_mask_u8,
             "text": "".join(t["char"] for t in final_tokens),
             "tokens": final_tokens,
             "strokes": all_strokes_export,
             "total_duration_ms": round(all_strokes_export[-1]["end_time_ms"], 1) if all_strokes_export else 0.0,
-            "theme": theme["name"],
+            "theme": theme_name,
         }
 
     def _add_markup_annotations(
@@ -819,18 +1090,16 @@ class SyntheticDatasetGenerator:
         is_dark: bool,
         rng: random.Random,
         t_cur: float,
-        W: int,
-        H: int,
+        safe_box: tuple[float, float, float, float],
         max_markups: int = 5,
     ) -> tuple[list[dict[str, Any]], float]:
-        """Dynamically add rich teacher/student markups (圈/划线/波浪线/指向箭头+批注/对勾/错叉/大括号/涂改)
-        anchored directly onto rendered text spans!
-        """
+        """Add rich teacher/student markups strictly inside `safe_box = (x_left, y_top, x_right, y_bot)`."""
         markup_tokens: list[dict[str, Any]] = []
         valid_groups = [g for g in line_token_groups if len(g) >= 2]
         if not valid_groups:
             return markup_tokens, t_cur
 
+        sx0, sy0, sx1, sy1 = safe_box
         red_col = (248, 113, 113) if is_dark else rng.choice(MARKUP_RED_COLORS)
         blue_col = (96, 165, 250) if is_dark else rng.choice(MARKUP_BLUE_COLORS)
         dark_col = (226, 232, 240) if is_dark else rng.choice(MARKUP_DARK_COLORS)
@@ -847,12 +1116,11 @@ class SyntheticDatasetGenerator:
             col = rng.choice([red_col, red_col, blue_col, dark_col])
 
             if mtype == "circle":
-                # Circle 1-4 consecutive characters (e.g., option, keyword, or final answer!)
                 k_len = min(len(grp), rng.randint(1, 4))
                 i0 = rng.randint(0, max(0, len(grp) - k_len))
                 bb = _span_bbox(grp[i0 : i0 + k_len])
                 if bb:
-                    g, t = build_circle_markup(bb, col, rng, t, width_px=rng.uniform(2.0, 2.8))
+                    g, t = build_circle_markup(bb, col, rng, t, width_px=rng.uniform(1.9, 2.7))
                     _draw_graphic_strokes_aa(canvas, alpha_graphics, g["strokes"], col, is_dark)
                     markup_tokens.append(_graphic_token_to_raw(g))
 
@@ -861,8 +1129,8 @@ class SyntheticDatasetGenerator:
                 k_len = rng.randint(min(3, hi_w), hi_w)
                 i0 = rng.randint(0, max(0, len(grp) - k_len))
                 bb = _span_bbox(grp[i0 : i0 + k_len])
-                if bb and (bb[2] - bb[0]) >= 36.0:
-                    g, t = build_wavy_markup(bb[0], bb[2], min(H - 12.0, bb[3] + 5.0), col, rng, t, width_px=rng.uniform(1.8, 2.5))
+                if bb and (bb[2] - bb[0]) >= 34.0:
+                    g, t = build_wavy_markup(bb[0], bb[2], min(sy1 - 8.0, bb[3] + 5.0), col, rng, t, width_px=rng.uniform(1.7, 2.4))
                     _draw_graphic_strokes_aa(canvas, alpha_graphics, g["strokes"], col, is_dark)
                     markup_tokens.append(_graphic_token_to_raw(g))
 
@@ -871,75 +1139,72 @@ class SyntheticDatasetGenerator:
                 k_len = rng.randint(min(2, hi_u), hi_u)
                 i0 = rng.randint(0, max(0, len(grp) - k_len))
                 bb = _span_bbox(grp[i0 : i0 + k_len])
-                if bb and (bb[2] - bb[0]) >= 28.0:
+                if bb and (bb[2] - bb[0]) >= 26.0:
                     g, t = build_underline_markup(
-                        bb[0] - 2.0, bb[2] + 2.0, min(H - 12.0, bb[3] + 4.0),
-                        col, rng, t, width_px=rng.uniform(1.8, 2.5), double=(rng.random() < 0.30),
+                        bb[0] - 2.0, bb[2] + 2.0, min(sy1 - 8.0, bb[3] + 4.0),
+                        col, rng, t, width_px=rng.uniform(1.7, 2.4), double=(rng.random() < 0.30),
                     )
                     _draw_graphic_strokes_aa(canvas, alpha_graphics, g["strokes"], col, is_dark)
                     markup_tokens.append(_graphic_token_to_raw(g))
 
             elif mtype == "pointer_arrow":
-                # Point from a span to open whitespace (right margin or below) + write short red/blue margin note!
                 k_len = min(len(grp), rng.randint(1, 3))
                 i0 = rng.randint(0, max(0, len(grp) - k_len))
                 bb = _span_bbox(grp[i0 : i0 + k_len])
                 if bb:
                     sx = 0.5 * (bb[0] + bb[2])
                     sy = bb[3] + 3.0
-                    # Choose open target direction (right margin if space, else downward-right)
-                    if bb[2] < W - 210.0:
-                        ex = min(W - 140.0, bb[2] + rng.uniform(55.0, 120.0))
-                        ey = float(np.clip(sy + rng.uniform(-25.0, 45.0), 60.0, H - 55.0))
+                    if bb[2] < sx1 - 165.0:
+                        ex = min(sx1 - 105.0, bb[2] + rng.uniform(45.0, 95.0))
+                        ey = float(np.clip(sy + rng.uniform(-22.0, 38.0), sy0 + 26.0, sy1 - 36.0))
                         sx = bb[2] + 4.0
                         sy = 0.5 * (bb[1] + bb[3])
                     else:
-                        ex = float(np.clip(sx + rng.uniform(-70.0, 70.0), 80.0, W - 150.0))
-                        ey = min(H - 48.0, sy + rng.uniform(38.0, 72.0))
-                    g, t = build_pointer_arrow((sx, sy), (ex, ey), col, rng, t, width_px=rng.uniform(1.9, 2.6), curved=(rng.random() < 0.72))
+                        ex = float(np.clip(sx + rng.uniform(-60.0, 60.0), sx0 + 30.0, sx1 - 115.0))
+                        ey = min(sy1 - 34.0, sy + rng.uniform(32.0, 62.0))
+                    g, t = build_pointer_arrow((sx, sy), (ex, ey), col, rng, t, width_px=rng.uniform(1.8, 2.5), curved=(rng.random() < 0.72))
                     _draw_graphic_strokes_aa(canvas, alpha_graphics, g["strokes"], col, is_dark)
                     markup_tokens.append(_graphic_token_to_raw(g))
-                    # Optionally write a short handwritten teacher annotation right at the arrow tip!
-                    if rng.random() < 0.65 and ex < W - 110.0:
+                    if rng.random() < 0.65 and ex < sx1 - 85.0:
                         note = rng.choice(MARGIN_ANNOTATIONS)
                         note_col_hex = "#{:02x}{:02x}{:02x}".format(*col)
-                        note_pen = resolve_pen_preset("teacher_red", color_override=note_col_hex, width_override_px=2.0)
+                        note_pen = resolve_pen_preset("teacher_red", color_override=note_col_hex, width_override_px=1.9)
                         n_toks, _, t, _ = _draw_text_span_onto_canvas(
                             text=note, modality="handwritten", x_start=ex + 6.0, baseline_y=ey + 8.0,
-                            max_x=W - 18.0, font_size=rng.uniform(20.0, 26.0),
+                            max_x=sx1 - 4.0, font_size=rng.uniform(18.0, 24.0),
                             printed_font=self.cjk_fonts[0], printed_col=col,
                             hw_profile="teacher_red", hw_pen=note_pen,
                             canvas=canvas, alpha_printed=alpha_printed, hw_batches=hw_batches,
                             printed_compiler=self.printed_compiler, is_dark=is_dark, rng=rng, t_cur=t,
+                            y_bounds=(sy0, sy1),
                         )
                         markup_tokens.extend(n_toks)
 
             elif mtype == "check_cross":
                 bb = _span_bbox(grp)
-                if bb:
-                    cx_m = min(W - 38.0, bb[2] + rng.uniform(18.0, 48.0))
-                    cy_m = 0.5 * (bb[1] + bb[3])
-                    sz = rng.uniform(24.0, 42.0)
+                if bb and bb[2] < sx1 - 32.0:
+                    cx_m = min(sx1 - 22.0, bb[2] + rng.uniform(16.0, 40.0))
+                    cy_m = float(np.clip(0.5 * (bb[1] + bb[3]), sy0 + 22.0, sy1 - 22.0))
+                    sz = rng.uniform(22.0, 36.0)
                     if rng.random() < 0.65:
-                        g, t = build_check_markup(cx_m, cy_m, sz, red_col, rng, t, width_px=rng.uniform(2.4, 3.2))
+                        g, t = build_check_markup(cx_m, cy_m, sz, red_col, rng, t, width_px=rng.uniform(2.2, 3.0))
                     else:
-                        g, t = build_cross_markup(cx_m, cy_m, sz, red_col, rng, t, width_px=rng.uniform(2.2, 3.0))
+                        g, t = build_cross_markup(cx_m, cy_m, sz, red_col, rng, t, width_px=rng.uniform(2.0, 2.8))
                     _draw_graphic_strokes_aa(canvas, alpha_graphics, g["strokes"], red_col, is_dark)
                     markup_tokens.append(_graphic_token_to_raw(g))
 
             elif mtype == "brace" and len(valid_groups) >= 2:
-                # Curly brace grouping two adjacent lines on left or right
                 idx_g = rng.randint(0, len(valid_groups) - 2)
                 b1 = _span_bbox(valid_groups[idx_g])
                 b2 = _span_bbox(valid_groups[idx_g + 1])
-                if b1 and b2 and 25.0 <= (b2[3] - b1[1]) <= 220.0:
-                    if rng.random() < 0.5 and min(b1[0], b2[0]) > 36.0:
-                        bx = min(b1[0], b2[0]) - 14.0
+                if b1 and b2 and 24.0 <= (b2[3] - b1[1]) <= 210.0:
+                    if rng.random() < 0.5 and min(b1[0], b2[0]) > sx0 + 22.0:
+                        bx = min(b1[0], b2[0]) - 12.0
                         facing = "left"
                     else:
-                        bx = min(W - 28.0, max(b1[2], b2[2]) + 16.0)
+                        bx = min(sx1 - 14.0, max(b1[2], b2[2]) + 14.0)
                         facing = "right"
-                    g, t = build_brace_markup(bx, b1[1], b2[3], col, rng, t, facing=facing, width_px=rng.uniform(1.9, 2.5))
+                    g, t = build_brace_markup(bx, b1[1], b2[3], col, rng, t, facing=facing, width_px=rng.uniform(1.8, 2.4))
                     _draw_graphic_strokes_aa(canvas, alpha_graphics, g["strokes"], col, is_dark)
                     markup_tokens.append(_graphic_token_to_raw(g))
 
@@ -948,11 +1213,50 @@ class SyntheticDatasetGenerator:
                 i0 = rng.randint(0, max(0, len(grp) - k_len))
                 bb = _span_bbox(grp[i0 : i0 + k_len])
                 if bb:
-                    g, t = build_scribble_markup(bb, dark_col, rng, t, width_px=rng.uniform(2.0, 2.8))
+                    g, t = build_scribble_markup(bb, dark_col, rng, t, width_px=rng.uniform(1.9, 2.6))
                     _draw_graphic_strokes_aa(canvas, alpha_graphics, g["strokes"], dark_col, is_dark)
                     markup_tokens.append(_graphic_token_to_raw(g))
 
         return markup_tokens, t
+
+    def _draw_diagram_in_box(
+        self,
+        *,
+        diag_box: tuple[float, float, float, float],
+        is_hw_diag: bool,
+        diag_col: tuple[int, int, int],
+        curve_col: tuple[int, int, int],
+        prefer_geometry: float,
+        printed_font: str,
+        hw_profile: str,
+        hw_pen: PenPresetConfig,
+        canvas: np.ndarray,
+        alpha_printed: np.ndarray,
+        alpha_graphics: np.ndarray,
+        hw_batches: dict[str, tuple[PenPresetConfig, list[StrokeTrajectory]]],
+        is_dark: bool,
+        rng: random.Random,
+        t_cur: float,
+        safe_box: tuple[float, float, float, float],
+    ) -> tuple[list[dict[str, Any]], float]:
+        if rng.random() < prefer_geometry:
+            g_list, lbls, t_cur = build_geometry_diagram(diag_box, rng, t_cur, is_handwritten=is_hw_diag, color_rgb=diag_col)
+        else:
+            g_list, lbls, t_cur = build_function_graph(diag_box, rng, t_cur, is_handwritten=is_hw_diag, axis_color=diag_col, curve_color=curve_col)
+        diag_toks: list[dict[str, Any]] = []
+        for g in g_list:
+            _draw_graphic_strokes_aa(canvas, alpha_graphics, g["strokes"], g["color_rgb"], is_dark)
+            diag_toks.append(_graphic_token_to_raw(g))
+        for lb in lbls:
+            lt, _, t_cur, _ = _draw_text_span_onto_canvas(
+                text=lb["text"], modality=lb["modality"], x_start=lb["xy"][0], baseline_y=lb["xy"][1] + lb["font_size"] * 0.85,
+                max_x=safe_box[2] - 4.0, font_size=lb["font_size"], printed_font=printed_font, printed_col=lb["color_rgb"],
+                hw_profile=hw_profile, hw_pen=hw_pen, canvas=canvas, alpha_printed=alpha_printed,
+                hw_batches=hw_batches, printed_compiler=self.printed_compiler, is_dark=is_dark, rng=rng, t_cur=t_cur,
+                y_bounds=(safe_box[1], safe_box[3]),
+            )
+            diag_toks.extend(lt)
+        return diag_toks, t_cur
 
     def generate_full_image_sample(
         self,
@@ -962,83 +1266,69 @@ class SyntheticDatasetGenerator:
         canvas_width: int | None = None,
         canvas_height: int | None = None,
         forced_kind: str | None = None,
+        split: str = "train",
     ) -> dict[str, Any]:
-        """Generate ONE V6 Universal Arbitrary-Aspect Real-World image (`1024 x 1024`) pulling from
-        42,248+ real K-12 multi-subject questions + 10+ real fonts + 2D fractions + rich geometry/function/markup
-        + open-world clutter + exact train-test letterbox framing!
+        """Generate ONE V7 Real-Photo-First multi-resolution image (93% authentic camera photos powered by
+        Blender Cycles 3D scenes + linear-light camera optics, 4% digital screenshots, 3% vocab stress).
         """
         rng = random.Random(seed)
         out_size = int(canvas_width or self.roi_width)
 
-        # If custom `page_lines` passed (e.g. Web UI live demo or classic 6-line exam), render cleanly!
         if page_lines is not None:
             return self._generate_custom_lines_page(seed, page_lines, out_size, out_size, rng)
 
         if forced_kind is None:
             r = rng.random()
-            if r < 0.22:
+            if r < 0.24:
                 kind = "real_exam_question"
-            elif r < 0.40:
+            elif r < 0.45:
                 kind = "diagram_math_problem"
-            elif r < 0.54:
-                kind = "english_and_bilingual"
-            elif r < 0.68:
+            elif r < 0.58:
                 kind = "notebook_handwriting"
+            elif r < 0.69:
+                kind = "english_and_bilingual"
             elif r < 0.78:
                 kind = "textbook_table_blank"
             elif r < 0.88:
-                kind = "digital_screenshot"
-            elif r < 0.94:
                 kind = "cluttered_small_multi_q"
+            elif r < 0.93:
+                kind = "screen_photo"
+            elif r < 0.97:
+                kind = "digital_screenshot"
             else:
                 kind = "large_wide_and_vocab"
         else:
             kind = forced_kind
 
-        # Choose TRUE NATIVE DYNAMIC RESOLUTION `(W, H)` from exact 32px-aligned buckets — ZERO letterbox padding!
-        # Every pixel & every Qwen3.5-VL visual token goes 100% onto real page content!
-        if kind == "digital_screenshot":
-            W, H = rng.choices(
-                [(1120, 512), (640, 1024), (1024, 768), (896, 896), (1152, 640)],
-                weights=[0.36, 0.28, 0.14, 0.10, 0.12],
-                k=1,
-            )[0]
-        elif kind in ("cluttered_small_multi_q", "real_exam_question", "english_and_bilingual"):
-            W, H = rng.choices(
-                [(1152, 640), (1024, 768), (768, 576), (768, 1024), (640, 1024), (896, 896), (1024, 1024), (1024, 384)],
-                weights=[0.18, 0.18, 0.08, 0.20, 0.10, 0.10, 0.10, 0.06],
-                k=1,
-            )[0]
-        elif kind in ("textbook_table_blank", "notebook_handwriting"):
-            W, H = rng.choices(
-                [(1024, 768), (768, 576), (768, 1024), (896, 896), (1024, 1024)],
-                weights=[0.32, 0.14, 0.24, 0.15, 0.15],
-                k=1,
-            )[0]
-        elif kind == "diagram_math_problem":
-            W, H = rng.choices(
-                [(1120, 512), (1152, 640), (1024, 768), (768, 1024), (896, 896), (1024, 1024)],
-                weights=[0.12, 0.18, 0.20, 0.22, 0.14, 0.14],
-                k=1,
-            )[0]
-        else:
-            W, H = rng.choices(
-                [(1024, 384), (1120, 512), (896, 896), (1024, 1024), (768, 576)],
-                weights=[0.30, 0.18, 0.20, 0.20, 0.12],
-                k=1,
-            )[0]
-
+        W, H = _sample_native_resolution(kind, rng)
         is_screenshot = kind == "digital_screenshot"
+        is_screen_photo = kind == "screen_photo"
+        is_real_paper_photo = (not is_screenshot) and (not is_screen_photo)
+
+        # Acquire a pre-rendered Blender Cycles 3D scene for ~78% of real-paper photo samples!
+        blender_scene: PreparedBlenderScene | None = None
+        if is_real_paper_photo and rng.random() < self.blender_photo_ratio:
+            pool = self._get_blender_pool(split=split)
+            if pool is not None and pool.available:
+                blender_scene = pool.prepare_scene(W, H, rng)
+
         border_mode = "photo"
         if is_screenshot:
             theme = {"name": "digital_white", "bg": (253, 253, 255), "dark": False}
             border_mode = "mobile_pdf" if (H > W and rng.random() < 0.55) else "screenshot"
+        elif is_screen_photo:
+            theme = {"name": "lcd_screen", "bg": (248, 250, 254), "dark": False}
+            border_mode = "screen_photo"
+        elif blender_scene is not None:
+            # Pure white paper albedo `(255, 255, 255)` so Blender Cycles shading `S` supplies 100% real paper color & lighting!
+            theme = {"name": "flat_white_albedo", "bg": (255, 255, 255), "dark": False}
         else:
-            theme = _sample_bg_theme(rng, allow_dark=(kind not in ("notebook_handwriting", "textbook_table_blank", "cluttered_small_multi_q")))
-        is_dark = bool(theme["dark"])
+            allow_dark = kind == "large_wide_and_vocab"
+            theme = _sample_bg_theme(rng, allow_dark=allow_dark)
+        is_dark = bool(theme["dark"]) and (blender_scene is None)
 
         base_rgb = np.array(theme["bg"], dtype=np.float32)
-        if not is_screenshot:
+        if not is_screenshot and not is_screen_photo and blender_scene is None:
             base_rgb = np.clip(base_rgb + np.array([rng.uniform(-5, 5) for _ in range(3)], dtype=np.float32), 10, 254)
         canvas = np.broadcast_to(base_rgb, (H, W, 3)).copy()
         alpha_printed = np.zeros((H, W), dtype=np.uint8)
@@ -1046,12 +1336,35 @@ class SyntheticDatasetGenerator:
         hw_batches: dict[str, tuple[PenPresetConfig, list[StrokeTrajectory]]] = {}
         highlighter_spans: list[tuple[float, float, float, float]] = []
 
+        # Compute exact safe layout rectangle `[x_left, y_top, x_right, y_bot]`!
+        if blender_scene is not None:
+            u0, v0, u1, v1 = blender_scene.safe_uv_box
+            x_left = u0 * W + max(10.0, W * rng.uniform(0.015, 0.045))
+            x_right = u1 * W - max(10.0, W * rng.uniform(0.015, 0.045))
+            y_top = v0 * H + max(10.0, H * rng.uniform(0.015, 0.050))
+            y_bot = v1 * H - max(10.0, H * rng.uniform(0.015, 0.045))
+        elif border_mode == "mobile_pdf":
+            x_left, x_right = W * 0.06, W * 0.94
+            y_top, y_bot = H * 0.16, H * 0.89
+        elif border_mode == "screen_photo":
+            x_left, x_right = W * 0.075, W * 0.925
+            y_top, y_bot = H * 0.095, H * 0.84
+        else:
+            x_pad = max(36.0, W * rng.uniform(0.065, 0.10))
+            x_left, x_right = x_pad, W - x_pad
+            y_top = H * rng.uniform(0.085, 0.14)
+            y_bot = H * rng.uniform(0.86, 0.92)
+
+        safe_box = (x_left, y_top, x_right, y_bot)
+        safe_w = max(180.0, x_right - x_left)
+        safe_h = max(180.0, y_bot - y_top)
+        y_bounds = (max(2.0, y_top - 8.0), min(H - 4.0, y_bot + 8.0))
+
         printed_font = rng.choice(self.cjk_fonts)
         en_font = rng.choice(self.en_fonts)
         printed_col = rng.choice(PRINTED_COLORS_DARK if is_dark else PRINTED_COLORS_LIGHT)
         hw_profile = rng.choice(HAND_PROFILES)
-        hw_pen_id = rng.choice(HW_PENS_LIGHT)
-        hw_col_override = rng.choice(HW_COLORS_DARK) if is_dark else None
+        add_watermark = is_real_paper_photo and (kind in ("real_exam_question", "diagram_math_problem", "cluttered_small_multi_q")) and (rng.random() < 0.18)
 
         raw_tokens: list[dict[str, Any]] = []
         line_groups: list[list[dict[str, Any]]] = []
@@ -1067,33 +1380,35 @@ class SyntheticDatasetGenerator:
             if for_markup:
                 line_groups.append(toks)
 
-        # Reserve safe top margin when mobile_pdf dark bar or desk stationery clutter is present!
-        top_safe = int(H * 0.16) if border_mode == "mobile_pdf" else int(H * rng.uniform(0.06, 0.15))
-        bot_safe = int(H * 0.10) if border_mode == "mobile_pdf" else int(H * 0.08)
-        x_pad = max(36.0, W * rng.uniform(0.055, 0.095))
-        x_left, x_right = x_pad, W - x_pad
-
         # ======================================================================
-        # REGIME 1: REAL EXAM QUESTION (42k real K-12 multi-subject + 2D fractions + student work + markups!)
+        # REGIME 1: REAL EXAM QUESTION (Dense K-12 multi-Q + headers + fill-in-blank + 2D fractions + mixed pens!)
         # ======================================================================
         if kind == "real_exam_question":
-            if rng.random() < 0.78:
-                prob = sample_real_k12_problem(rng)
-                stem_lines = list(prob["stem"])
-                hw_lines = list(prob["hw"])
-            else:
-                stem_lines = [sample_random_gb2312_line(rng, 18, 32) for _ in range(rng.randint(2, 3))]
-                hw_lines = [sample_random_gb2312_line(rng, 10, 20) for _ in range(rng.randint(1, 2))]
+            fs_p = float(np.clip(min(safe_w / 30.0, safe_h / 26.0) * rng.uniform(0.85, 1.15), 14.5, 25.0))
+            fs_h = fs_p * rng.uniform(1.04, 1.26)
+            hw_pen = _sample_hw_pen(rng, width_px=float(np.clip(fs_h * 0.062, 1.4, 2.8)), is_dark=is_dark)
+            p_step = fs_p * rng.uniform(1.48, 1.76)
+            h_step = fs_h * rng.uniform(1.55, 1.88)
+            y_cur = y_top
 
-            fs_p = rng.uniform(15.0, 26.0)  # Covers real small exam print (15px) up to large print (26px)!
-            fs_h = fs_p * rng.uniform(1.04, 1.28)
-            hw_pen = resolve_pen_preset(hw_pen_id, color_override=hw_col_override, width_override_px=float(np.clip(fs_h * 0.062, 1.5, 3.0)))
+            # 40% authentic exam header line (matching `86114.png`, `42773.png`, `130522.png`!)
+            if rng.random() < 0.40:
+                hdr_txt = rng.choice(EXAM_HEADERS)
+                hdr_col = rng.choice(HEADER_ACCENT_COLORS) if rng.random() < 0.30 else printed_col
+                th, _, t_cur, _ = _draw_text_span_onto_canvas(
+                    text=hdr_txt, modality="printed", x_start=x_left + safe_w * rng.uniform(0.0, 0.14),
+                    baseline_y=y_cur + fs_p * 0.9, max_x=x_right, font_size=fs_p + 2.0,
+                    printed_font=printed_font, printed_col=hdr_col, hw_profile=hw_profile, hw_pen=hw_pen,
+                    canvas=canvas, alpha_printed=alpha_printed, hw_batches=hw_batches,
+                    printed_compiler=self.printed_compiler, is_dark=is_dark, rng=rng, t_cur=t_cur,
+                    y_bounds=y_bounds,
+                )
+                _append_line(th, for_markup=False)
+                y_cur += p_step * 1.25
 
-            y_cur = float(top_safe)
-            p_step = fs_p * rng.uniform(1.50, 1.82)
-
-            # 25% start with an authentic 2D stacked math fraction line!
-            if rng.random() < 0.25 and y_cur < H * 0.35:
+            # Optional 2D stacked fraction OR fill-in-the-blank line with handwritten answer right on top!
+            r_extra = rng.random()
+            if r_extra < 0.28 and y_cur < y_top + safe_h * 0.40:
                 pre, num, den, suf = rng.choice(MATH_2D_FRACTIONS)
                 ftoks, t_cur = _draw_2d_fraction_line(
                     prefix=pre, num=num, den=den, suffix=suf, modality="printed",
@@ -1101,163 +1416,299 @@ class SyntheticDatasetGenerator:
                     printed_font=printed_font, printed_col=printed_col, hw_profile=hw_profile, hw_pen=hw_pen,
                     canvas=canvas, alpha_printed=alpha_printed, alpha_graphics=alpha_graphics,
                     hw_batches=hw_batches, printed_compiler=self.printed_compiler, is_dark=is_dark, rng=rng, t_cur=t_cur,
+                    y_bounds=y_bounds,
                 )
                 _append_line(ftoks, for_markup=False)
-                y_cur += fs_p * 2.55
-
-            for s_line in stem_lines[:4]:
-                if y_cur > H * 0.60:
-                    break
-                wrapped, y_cur, t_cur = _draw_wrapped_text_paragraph(
-                    text=s_line, modality="printed", x_start=x_left, y_cur=y_cur, y_max=H * 0.62,
-                    max_x=x_right, font_size=fs_p, line_step=p_step,
-                    printed_font=printed_font, printed_col=printed_col,
+                y_cur += fs_p * 2.45
+            elif r_extra < 0.56 and y_cur < y_top + safe_h * 0.40:
+                pre, ans, suf = rng.choice(FILL_IN_BLANK_ITEMS)
+                btoks, t_cur = _draw_fill_in_blank_line(
+                    prefix=pre, answer=ans, suffix=suf, x_start=x_left, baseline_y=y_cur + fs_p * 0.92,
+                    max_x=x_right, font_size=fs_p, printed_font=printed_font, printed_col=printed_col,
                     hw_profile=hw_profile, hw_pen=hw_pen, canvas=canvas, alpha_printed=alpha_printed,
-                    hw_batches=hw_batches, printed_compiler=self.printed_compiler, is_dark=is_dark, rng=rng, t_cur=t_cur,
-                    max_wrap_lines=2,
+                    alpha_graphics=alpha_graphics, hw_batches=hw_batches, printed_compiler=self.printed_compiler,
+                    is_dark=is_dark, rng=rng, t_cur=t_cur, y_bounds=y_bounds,
                 )
-                for toks in wrapped:
-                    _append_line(toks, for_markup=True)
-                    if toks and rng.random() < 0.22:
-                        hi_h = max(1, min(8, len(toks)))
-                        bb_hl = _span_bbox(toks[:rng.randint(min(3, hi_h), hi_h)])
-                        if bb_hl:
-                            highlighter_spans.append(bb_hl)
+                _append_line(btoks, for_markup=True)
+                y_cur += p_step * 1.25
 
-            if rng.random() < 0.38 and (H - bot_safe - y_cur) > 250:
-                diag_w = min(x_right - x_left - 30.0, rng.uniform(220.0, 320.0))
-                diag_h = min(H - bot_safe - y_cur - 90.0, rng.uniform(165.0, 225.0))
-                if diag_w > 160 and diag_h > 130:
-                    dx0 = rng.uniform(x_left + 12.0, max(x_left + 14.0, x_right - diag_w - 12.0))
-                    diag_box = (dx0, y_cur + 8.0, dx0 + diag_w, y_cur + 8.0 + diag_h)
-                    if rng.random() < 0.52:
-                        g_list, lbls, t_cur = build_geometry_diagram(diag_box, rng, t_cur, is_handwritten=False, color_rgb=printed_col)
-                    else:
-                        g_list, lbls, t_cur = build_function_graph(diag_box, rng, t_cur, is_handwritten=False, axis_color=printed_col, curve_color=printed_col)
-                    diag_toks = []
-                    for g in g_list:
-                        _draw_graphic_strokes_aa(canvas, alpha_graphics, g["strokes"], g["color_rgb"], is_dark)
-                        diag_toks.append(_graphic_token_to_raw(g))
-                    for lb in lbls:
-                        lt, _, t_cur, _ = _draw_text_span_onto_canvas(
-                            text=lb["text"], modality=lb["modality"], x_start=lb["xy"][0], baseline_y=lb["xy"][1] + lb["font_size"] * 0.85,
-                            max_x=W - 14.0, font_size=lb["font_size"], printed_font=printed_font, printed_col=lb["color_rgb"],
+            # Stack 2-4 realistic K-12 problems until page fills 60-85% vertically (just like real exam photos!)
+            target_fill_y = y_top + safe_h * rng.uniform(0.62, 0.86)
+            for p_i in range(4):
+                if y_cur > min(y_bot - fs_p * 3.5, target_fill_y) or len(raw_tokens) > 205:
+                    break
+                if rng.random() < 0.85:
+                    prob = sample_real_k12_problem(rng)
+                    stem_lines = list(prob["stem"])[:3]
+                    hw_lines = list(prob["hw"])[:2]
+                else:
+                    stem_lines = [sample_random_gb2312_line(rng, 18, 30) for _ in range(2)]
+                    hw_lines = [sample_random_gb2312_line(rng, 12, 22)]
+
+                # 42% on problem 0 when wide enough: side-by-side text on left + diagram on right!
+                do_side = (p_i == 0) and (safe_w >= 460) and (y_bot - y_cur >= 230) and (rng.random() < 0.42)
+                if do_side:
+                    diag_w = min(safe_w * 0.36, rng.uniform(175.0, 255.0))
+                    diag_h = min(y_bot - y_cur - 90.0, rng.uniform(155.0, 215.0))
+                    text_max_x = x_right - diag_w - 16.0
+                    y_block0 = y_cur
+                    for s_line in stem_lines:
+                        if y_cur > y_block0 + diag_h + 15.0 or len(raw_tokens) > 210:
+                            break
+                        wrapped, y_cur, t_cur = _draw_wrapped_text_paragraph(
+                            text=s_line, modality="printed", x_start=x_left, y_cur=y_cur, y_max=y_block0 + diag_h + 25.0,
+                            max_x=text_max_x, font_size=fs_p, line_step=p_step,
+                            printed_font=printed_font, printed_col=printed_col,
                             hw_profile=hw_profile, hw_pen=hw_pen, canvas=canvas, alpha_printed=alpha_printed,
                             hw_batches=hw_batches, printed_compiler=self.printed_compiler, is_dark=is_dark, rng=rng, t_cur=t_cur,
+                            max_wrap_lines=2, y_bounds=y_bounds,
                         )
-                        diag_toks.extend(lt)
-                    _append_line(diag_toks, for_markup=False)
-                    y_cur += diag_h + 20.0
+                        for toks in wrapped:
+                            _append_line(toks, for_markup=True)
+                    diag_box = (x_right - diag_w, y_block0 + 4.0, x_right - 4.0, y_block0 + 4.0 + diag_h)
+                    dtoks, t_cur = self._draw_diagram_in_box(
+                        diag_box=diag_box, is_hw_diag=False, diag_col=printed_col, curve_col=printed_col,
+                        prefer_geometry=0.60, printed_font=printed_font, hw_profile=hw_profile, hw_pen=hw_pen,
+                        canvas=canvas, alpha_printed=alpha_printed, alpha_graphics=alpha_graphics,
+                        hw_batches=hw_batches, is_dark=is_dark, rng=rng, t_cur=t_cur, safe_box=safe_box,
+                    )
+                    _append_line(dtoks, for_markup=False)
+                    y_cur = max(y_cur, y_block0 + diag_h + 18.0)
+                else:
+                    for s_line in stem_lines:
+                        if y_cur > y_bot - fs_p * 3.0 or len(raw_tokens) > 210:
+                            break
+                        wrapped, y_cur, t_cur = _draw_wrapped_text_paragraph(
+                            text=s_line, modality="printed", x_start=x_left, y_cur=y_cur, y_max=y_bot - fs_p * 2.5,
+                            max_x=x_right, font_size=fs_p, line_step=p_step,
+                            printed_font=printed_font, printed_col=printed_col,
+                            hw_profile=hw_profile, hw_pen=hw_pen, canvas=canvas, alpha_printed=alpha_printed,
+                            hw_batches=hw_batches, printed_compiler=self.printed_compiler, is_dark=is_dark, rng=rng, t_cur=t_cur,
+                            max_wrap_lines=2, y_bounds=y_bounds,
+                        )
+                        for toks in wrapped:
+                            _append_line(toks, for_markup=True)
+                            if toks and rng.random() < 0.18:
+                                hi_h = max(1, min(8, len(toks)))
+                                bb_hl = _span_bbox(toks[: rng.randint(min(3, hi_h), hi_h)])
+                                if bb_hl:
+                                    highlighter_spans.append(bb_hl)
 
-            y_cur += rng.uniform(10.0, 24.0)
-            h_step = fs_h * rng.uniform(1.60, 1.95)
-            for h_line in hw_lines[:2]:
-                if y_cur > H - bot_safe - fs_h:
-                    break
-                wrapped, y_cur, t_cur = _draw_wrapped_text_paragraph(
-                    text=h_line, modality="handwritten", x_start=x_left + rng.uniform(0.0, 22.0),
-                    y_cur=y_cur, y_max=H - bot_safe - fs_h, max_x=x_right, font_size=fs_h, line_step=h_step,
-                    printed_font=printed_font, printed_col=printed_col,
-                    hw_profile=hw_profile, hw_pen=hw_pen, canvas=canvas, alpha_printed=alpha_printed,
-                    hw_batches=hw_batches, printed_compiler=self.printed_compiler, is_dark=is_dark, rng=rng, t_cur=t_cur,
-                    max_wrap_lines=2,
-                )
-                for toks in wrapped:
-                    _append_line(toks, for_markup=True)
+                # Student handwritten work (25% chance: mix a second red correction pen on line 2!)
+                y_cur += rng.uniform(6.0, 14.0)
+                for h_idx, h_line in enumerate(hw_lines):
+                    if y_cur > y_bot - fs_h * 1.2 or len(raw_tokens) > 235:
+                        break
+                    use_pen = hw_pen
+                    if h_idx == 1 and not is_dark and rng.random() < 0.28:
+                        use_pen = resolve_pen_preset("gel_red", width_override_px=hw_pen.base_width_px)
+                    wrapped, y_cur, t_cur = _draw_wrapped_text_paragraph(
+                        text=h_line, modality="handwritten", x_start=x_left + rng.uniform(4.0, 26.0),
+                        y_cur=y_cur, y_max=y_bot - fs_h * 1.1, max_x=x_right, font_size=fs_h, line_step=h_step,
+                        printed_font=printed_font, printed_col=printed_col,
+                        hw_profile=hw_profile, hw_pen=use_pen, canvas=canvas, alpha_printed=alpha_printed,
+                        hw_batches=hw_batches, printed_compiler=self.printed_compiler, is_dark=is_dark, rng=rng, t_cur=t_cur,
+                        max_wrap_lines=2, y_bounds=y_bounds,
+                    )
+                    for toks in wrapped:
+                        _append_line(toks, for_markup=True)
+                y_cur += fs_p * rng.uniform(0.65, 1.25)
 
             m_toks, t_cur = self._add_markup_annotations(
                 line_token_groups=line_groups, canvas=canvas, alpha_printed=alpha_printed,
                 alpha_graphics=alpha_graphics, hw_batches=hw_batches, is_dark=is_dark,
-                rng=rng, t_cur=t_cur, W=W, H=H, max_markups=4,
+                rng=rng, t_cur=t_cur, safe_box=safe_box, max_markups=4,
             )
             _append_line(m_toks, for_markup=False)
-            warp_strength = rng.uniform(0.45, 1.0)
+            warp_strength = rng.uniform(0.55, 1.10)
 
         # ======================================================================
-        # REGIME 2: DIAGRAM MATH/PHYSICS PROBLEM (Prominent Geometry OR Function Plot + 42k Real Stems!)
+        # REGIME 2: DIAGRAM MATH/PHYSICS PROBLEM (50% Side-by-Side + 50% Stacked + Pencil/Pen Derivation!)
         # ======================================================================
         elif kind == "diagram_math_problem":
-            fs_p = rng.uniform(18.0, 26.0)
+            fs_p = float(np.clip(min(safe_w / 28.0, safe_h / 24.0) * rng.uniform(0.88, 1.14), 15.0, 25.0))
             fs_h = fs_p * rng.uniform(1.02, 1.24)
-            hw_pen = resolve_pen_preset(hw_pen_id, color_override=hw_col_override, width_override_px=float(np.clip(fs_h * 0.06, 1.6, 3.0)))
-            y_cur = float(top_safe)
-
+            hw_pen = _sample_hw_pen(rng, width_px=float(np.clip(fs_h * 0.060, 1.4, 2.8)), is_dark=is_dark)
+            y_cur = y_top
             prob = sample_real_k12_problem(rng, subject=rng.choice(["math", "physics"]))
-            for s_line in prob["stem"][:2]:
-                if y_cur > H * 0.30:
+            is_hw_diag = rng.random() < 0.30
+            diag_col = (224, 232, 244) if is_dark else (rng.choice(MARKUP_BLUE_COLORS) if is_hw_diag else printed_col)
+            curve_col = (96, 165, 250) if is_dark else (rng.choice(MARKUP_RED_COLORS + MARKUP_BLUE_COLORS) if rng.random() < 0.42 else diag_col)
+
+            if safe_w >= 460 and rng.random() < 0.50:
+                # Authentic Chinese K-12 exam side-by-side: stem on LEFT, diagram on RIGHT!
+                diag_w = min(safe_w * 0.42, rng.uniform(200.0, 310.0))
+                diag_h = min(safe_h * 0.44, rng.uniform(180.0, 275.0))
+                text_max_x = x_right - diag_w - 16.0
+                y_blk = y_cur
+                for s_line in prob["stem"][:3]:
+                    if y_cur > y_blk + diag_h + 25.0:
+                        break
+                    wrapped, y_cur, t_cur = _draw_wrapped_text_paragraph(
+                        text=s_line, modality="printed", x_start=x_left, y_cur=y_cur, y_max=y_blk + diag_h + 30.0,
+                        max_x=text_max_x, font_size=fs_p, line_step=fs_p * 1.56,
+                        printed_font=printed_font, printed_col=printed_col,
+                        hw_profile=hw_profile, hw_pen=hw_pen, canvas=canvas, alpha_printed=alpha_printed,
+                        hw_batches=hw_batches, printed_compiler=self.printed_compiler, is_dark=is_dark, rng=rng, t_cur=t_cur,
+                        max_wrap_lines=2, y_bounds=y_bounds,
+                    )
+                    for toks in wrapped:
+                        _append_line(toks, for_markup=True)
+                diag_box = (x_right - diag_w, y_blk + 6.0, x_right - 4.0, y_blk + 6.0 + diag_h)
+                dtoks, t_cur = self._draw_diagram_in_box(
+                    diag_box=diag_box, is_hw_diag=is_hw_diag, diag_col=diag_col, curve_col=curve_col,
+                    prefer_geometry=0.52, printed_font=printed_font, hw_profile=hw_profile, hw_pen=hw_pen,
+                    canvas=canvas, alpha_printed=alpha_printed, alpha_graphics=alpha_graphics,
+                    hw_batches=hw_batches, is_dark=is_dark, rng=rng, t_cur=t_cur, safe_box=safe_box,
+                )
+                _append_line(dtoks, for_markup=False)
+                y_cur = max(y_cur, y_blk + diag_h + 20.0)
+            else:
+                for s_line in prob["stem"][:2]:
+                    if y_cur > y_top + safe_h * 0.34:
+                        break
+                    wrapped, y_cur, t_cur = _draw_wrapped_text_paragraph(
+                        text=s_line, modality="printed", x_start=x_left, y_cur=y_cur, y_max=y_top + safe_h * 0.35,
+                        max_x=x_right, font_size=fs_p, line_step=fs_p * 1.56,
+                        printed_font=printed_font, printed_col=printed_col,
+                        hw_profile=hw_profile, hw_pen=hw_pen, canvas=canvas, alpha_printed=alpha_printed,
+                        hw_batches=hw_batches, printed_compiler=self.printed_compiler, is_dark=is_dark, rng=rng, t_cur=t_cur,
+                        max_wrap_lines=2, y_bounds=y_bounds,
+                    )
+                    for toks in wrapped:
+                        _append_line(toks, for_markup=True)
+                diag_h = min(safe_h * 0.40, rng.uniform(190.0, 310.0))
+                diag_w = min(safe_w - 20.0, rng.uniform(250.0, 440.0))
+                dx0 = rng.uniform(x_left + 8.0, max(x_left + 10.0, x_right - diag_w - 8.0))
+                diag_box = (dx0, y_cur + 8.0, dx0 + diag_w, y_cur + 8.0 + diag_h)
+                dtoks, t_cur = self._draw_diagram_in_box(
+                    diag_box=diag_box, is_hw_diag=is_hw_diag, diag_col=diag_col, curve_col=curve_col,
+                    prefer_geometry=0.50, printed_font=printed_font, hw_profile=hw_profile, hw_pen=hw_pen,
+                    canvas=canvas, alpha_printed=alpha_printed, alpha_graphics=alpha_graphics,
+                    hw_batches=hw_batches, is_dark=is_dark, rng=rng, t_cur=t_cur, safe_box=safe_box,
+                )
+                _append_line(dtoks, for_markup=False)
+                y_cur += diag_h + 22.0
+
+            # Student handwritten solution + optional second follow-up question below!
+            for h_line in prob["hw"][:3]:
+                if y_cur > y_bot - fs_h * 1.2 or len(raw_tokens) > 225:
                     break
                 wrapped, y_cur, t_cur = _draw_wrapped_text_paragraph(
-                    text=s_line, modality="printed", x_start=x_left, y_cur=y_cur, y_max=H * 0.32,
-                    max_x=x_right, font_size=fs_p, line_step=fs_p * 1.58,
+                    text=h_line, modality="handwritten", x_start=x_left + rng.uniform(6.0, 20.0),
+                    y_cur=y_cur, y_max=y_bot - fs_h * 1.1, max_x=x_right, font_size=fs_h, line_step=fs_h * 1.66,
                     printed_font=printed_font, printed_col=printed_col,
                     hw_profile=hw_profile, hw_pen=hw_pen, canvas=canvas, alpha_printed=alpha_printed,
                     hw_batches=hw_batches, printed_compiler=self.printed_compiler, is_dark=is_dark, rng=rng, t_cur=t_cur,
-                    max_wrap_lines=2,
+                    max_wrap_lines=2, y_bounds=y_bounds,
                 )
                 for toks in wrapped:
                     _append_line(toks, for_markup=True)
 
-            is_hw_diag = rng.random() < 0.35
-            diag_col = (224, 232, 244) if is_dark else (rng.choice(MARKUP_BLUE_COLORS) if is_hw_diag else printed_col)
-            curve_col = (96, 165, 250) if is_dark else (rng.choice(MARKUP_RED_COLORS + MARKUP_BLUE_COLORS) if rng.random() < 0.45 else diag_col)
-            diag_h = min(H * 0.38, rng.uniform(220.0, 340.0))
-            diag_w = min(x_right - x_left - 24.0, rng.uniform(300.0, 480.0))
-            dx0 = rng.uniform(x_left + 10.0, max(x_left + 12.0, x_right - diag_w - 10.0))
-            diag_box = (dx0, y_cur + 10.0, dx0 + diag_w, y_cur + 10.0 + diag_h)
+            # Fill remaining bottom whitespace with a second short question + optional second compact diagram (like `143178.png`!)
+            if (y_bot - y_cur) > fs_p * 5.0 and len(raw_tokens) < 185:
+                y_cur += fs_p * 0.9
+                prob2 = sample_real_k12_problem(rng, subject="math")
+                for s_line in prob2["stem"][:2]:
+                    if y_cur > y_bot - fs_p * 1.5 or len(raw_tokens) > 220:
+                        break
+                    wrapped, y_cur, t_cur = _draw_wrapped_text_paragraph(
+                        text=s_line, modality="printed", x_start=x_left, y_cur=y_cur, y_max=y_bot - fs_p * 1.4,
+                        max_x=x_right, font_size=fs_p, line_step=fs_p * 1.56,
+                        printed_font=printed_font, printed_col=printed_col,
+                        hw_profile=hw_profile, hw_pen=hw_pen, canvas=canvas, alpha_printed=alpha_printed,
+                        hw_batches=hw_batches, printed_compiler=self.printed_compiler, is_dark=is_dark, rng=rng, t_cur=t_cur,
+                        max_wrap_lines=2, y_bounds=y_bounds,
+                    )
+                    for toks in wrapped:
+                        _append_line(toks, for_markup=True)
+                if prob2["hw"] and (y_bot - y_cur) > fs_h * 1.6 and len(raw_tokens) < 235:
+                    wrapped_h2, y_cur, t_cur = _draw_wrapped_text_paragraph(
+                        text=prob2["hw"][0], modality="handwritten", x_start=x_left + 10.0, y_cur=y_cur + 4.0,
+                        y_max=y_bot - fs_h * 1.1, max_x=x_right, font_size=fs_h, line_step=fs_h * 1.64,
+                        printed_font=printed_font, printed_col=printed_col,
+                        hw_profile=hw_profile, hw_pen=hw_pen, canvas=canvas, alpha_printed=alpha_printed,
+                        hw_batches=hw_batches, printed_compiler=self.printed_compiler, is_dark=is_dark, rng=rng, t_cur=t_cur,
+                        max_wrap_lines=2, y_bounds=y_bounds,
+                    )
+                    for toks in wrapped_h2:
+                        _append_line(toks, for_markup=True)
 
-            if rng.random() < 0.48:
-                g_list, lbls, t_cur = build_geometry_diagram(diag_box, rng, t_cur, is_handwritten=is_hw_diag, color_rgb=diag_col)
+            m_toks, t_cur = self._add_markup_annotations(
+                line_token_groups=line_groups, canvas=canvas, alpha_printed=alpha_printed,
+                alpha_graphics=alpha_graphics, hw_batches=hw_batches, is_dark=is_dark,
+                rng=rng, t_cur=t_cur, safe_box=safe_box, max_markups=3,
+            )
+            _append_line(m_toks, for_markup=False)
+            warp_strength = rng.uniform(0.50, 1.05)
+
+        # ======================================================================
+        # REGIME 3: LINED NOTEBOOK HANDWRITING (Dense realistic student homework + red teacher marks!)
+        # ======================================================================
+        elif kind == "notebook_handwriting":
+            fs_h = float(np.clip(min(safe_w / 22.0, safe_h / 20.0) * rng.uniform(0.82, 1.18), 18.0, 32.0))
+            line_step = fs_h * rng.uniform(1.70, 2.15)
+            x_nb_left = x_left + 12.0
+            x_nb_right = x_right - 4.0
+
+            nb_im = Image.fromarray(np.clip(canvas, 0, 255).astype(np.uint8), mode="RGB")
+            dr_nb = ImageDraw.Draw(nb_im)
+            rule_col = rng.choice([(176, 200, 226), (172, 210, 194), (190, 198, 212)])
+            for ry in np.arange(y_top + fs_h * 0.96, y_bot, line_step):
+                dr_nb.line([(int(x_left - 8), int(ry)), (int(x_right + 8), int(ry))], fill=rule_col, width=1)
+            if rng.random() < 0.72:
+                dr_nb.line([(int(x_nb_left - 10), int(y_top - 10)), (int(x_nb_left - 10), int(y_bot + 10))], fill=(224, 152, 152), width=1)
+                dr_nb.line([(int(x_left - 8), int(y_top - 10)), (int(x_right + 8), int(y_top - 10))], fill=(214, 148, 148), width=2)
+            canvas = np.asarray(nb_im, dtype=np.float32)
+
+            nb_profile = rng.choice(["hand_cursive", "hand_hurried", "student_fast", "hand_neat_slant", "student_neat", "hand_neat", "hand_neat_slim"])
+            hw_pen = _sample_hw_pen(rng, width_px=float(np.clip(fs_h * rng.uniform(0.052, 0.072), 1.4, 2.8)), is_dark=False, force_pencil_prob=0.20)
+            r_nb = rng.random()
+            if r_nb < 0.55:
+                p_nb1 = sample_real_k12_problem(rng)
+                p_nb2 = sample_real_k12_problem(rng)
+                p_nb3 = sample_real_k12_problem(rng)
+                nb_lines = list(p_nb1["stem"])[:2] + list(p_nb1["hw"])[:2] + list(p_nb2["stem"])[:2] + list(p_nb2["hw"])[:2] + list(p_nb3["stem"])[:2]
+            elif r_nb < 0.80:
+                nb_lines = list(rng.choice(NOTEBOOK_PARAGRAPHS)) + list(rng.choice(NOTEBOOK_PARAGRAPHS))
             else:
-                g_list, lbls, t_cur = build_function_graph(diag_box, rng, t_cur, is_handwritten=is_hw_diag, axis_color=diag_col, curve_color=curve_col)
+                nb_lines = [sample_random_gb2312_line(rng, 14, 24) for _ in range(rng.randint(7, 10))]
 
-            diag_toks = []
-            for g in g_list:
-                _draw_graphic_strokes_aa(canvas, alpha_graphics, g["strokes"], g["color_rgb"], is_dark)
-                diag_toks.append(_graphic_token_to_raw(g))
-            for lb in lbls:
-                lt, _, t_cur, _ = _draw_text_span_onto_canvas(
-                    text=lb["text"], modality=lb["modality"], x_start=lb["xy"][0], baseline_y=lb["xy"][1] + lb["font_size"] * 0.85,
-                    max_x=W - 16.0, font_size=lb["font_size"], printed_font=printed_font, printed_col=lb["color_rgb"],
-                    hw_profile=hw_profile, hw_pen=hw_pen, canvas=canvas, alpha_printed=alpha_printed,
-                    hw_batches=hw_batches, printed_compiler=self.printed_compiler, is_dark=is_dark, rng=rng, t_cur=t_cur,
-                )
-                diag_toks.extend(lt)
-            _append_line(diag_toks, for_markup=False)
-            y_cur += diag_h + 24.0
-
-            for h_line in prob["hw"][:2]:
-                if y_cur > H - bot_safe - fs_h:
+            y_cur = y_top
+            for idx_l, nl in enumerate(nb_lines):
+                if y_cur + fs_h > y_bot or len(raw_tokens) > 235:
                     break
+                # 25% switch to red teacher correction pen on final lines (matching `151958.png`!)
+                use_pen = resolve_pen_preset("gel_red", width_override_px=hw_pen.base_width_px) if (idx_l >= 4 and rng.random() < 0.35) else hw_pen
                 wrapped, y_cur, t_cur = _draw_wrapped_text_paragraph(
-                    text=h_line, modality="handwritten", x_start=x_left + 10.0, y_cur=y_cur, y_max=H - bot_safe - fs_h,
-                    max_x=x_right, font_size=fs_h, line_step=fs_h * 1.68,
+                    text=nl, modality="handwritten", x_start=x_nb_left + rng.uniform(-4.0, 10.0),
+                    y_cur=y_cur, y_max=y_bot - fs_h * 0.8, max_x=x_nb_right, font_size=fs_h, line_step=line_step,
                     printed_font=printed_font, printed_col=printed_col,
-                    hw_profile=hw_profile, hw_pen=hw_pen, canvas=canvas, alpha_printed=alpha_printed,
-                    hw_batches=hw_batches, printed_compiler=self.printed_compiler, is_dark=is_dark, rng=rng, t_cur=t_cur,
-                    max_wrap_lines=2,
+                    hw_profile=nb_profile, hw_pen=use_pen, canvas=canvas, alpha_printed=alpha_printed,
+                    hw_batches=hw_batches, printed_compiler=self.printed_compiler, is_dark=False, rng=rng, t_cur=t_cur,
+                    max_wrap_lines=2, y_bounds=y_bounds,
                 )
                 for toks in wrapped:
                     _append_line(toks, for_markup=True)
 
             m_toks, t_cur = self._add_markup_annotations(
                 line_token_groups=line_groups, canvas=canvas, alpha_printed=alpha_printed,
-                alpha_graphics=alpha_graphics, hw_batches=hw_batches, is_dark=is_dark,
-                rng=rng, t_cur=t_cur, W=W, H=H, max_markups=3,
+                alpha_graphics=alpha_graphics, hw_batches=hw_batches, is_dark=False,
+                rng=rng, t_cur=t_cur, safe_box=safe_box, max_markups=4,
             )
             _append_line(m_toks, for_markup=False)
-            warp_strength = rng.uniform(0.40, 0.95)
+            warp_strength = rng.uniform(0.60, 1.12)
 
         # ======================================================================
-        # REGIME 3: REAL ENGLISH & BILINGUAL WORKSHEETS (9,248 real English exams in Times/Arial/Georgia!)
+        # REGIME 4: ENGLISH & BILINGUAL WORKSHEETS (9,248 real English exams in Times/Arial/Georgia!)
         # ======================================================================
         elif kind == "english_and_bilingual":
-            fs_p = rng.uniform(16.0, 25.0)
-            fs_h = fs_p * rng.uniform(1.05, 1.25)
-            hw_pen = resolve_pen_preset(hw_pen_id, color_override=hw_col_override, width_override_px=float(np.clip(fs_h * 0.06, 1.5, 2.8)))
-            y_cur = float(top_safe)
-            p_step = fs_p * rng.uniform(1.55, 1.85)
+            fs_p = float(np.clip(min(safe_w / 32.0, safe_h / 26.0) * rng.uniform(0.88, 1.15), 14.5, 24.0))
+            fs_h = fs_p * rng.uniform(1.05, 1.24)
+            hw_pen = _sample_hw_pen(rng, width_px=float(np.clip(fs_h * 0.058, 1.4, 2.6)), is_dark=is_dark)
+            y_cur = y_top
+            p_step = fs_p * rng.uniform(1.52, 1.82)
 
-            # Optional Chinese section title (like `二、单词拼写` in 1332.jpeg!)
             if rng.random() < 0.65:
                 sec_hdr = rng.choice(["【综合练习】二、单词拼写", "一、单项选择（每小题2分）", "三、阅读理解与完形填空", "Unit 4 English Practice"])
                 t_hdr, _, t_cur, _ = _draw_text_span_onto_canvas(
@@ -1265,43 +1716,41 @@ class SyntheticDatasetGenerator:
                     max_x=x_right, font_size=fs_p + 2, printed_font=printed_font, printed_col=printed_col,
                     hw_profile=hw_profile, hw_pen=hw_pen, canvas=canvas, alpha_printed=alpha_printed,
                     hw_batches=hw_batches, printed_compiler=self.printed_compiler, is_dark=is_dark, rng=rng, t_cur=t_cur,
+                    y_bounds=y_bounds,
                 )
                 _append_line(t_hdr, for_markup=True)
-                y_cur += p_step * 1.15
+                y_cur += p_step * 1.20
 
-            # Stack 2-3 real English questions!
-            n_q = rng.randint(2, 3)
-            for q_i in range(n_q):
-                if y_cur > H - bot_safe - fs_p * 3.0:
+            target_fill_y = y_top + safe_h * rng.uniform(0.62, 0.85)
+            for q_i in range(6):
+                if y_cur > min(y_bot - fs_p * 2.5, target_fill_y) or len(raw_tokens) > 215:
                     break
                 e_prob = sample_real_english_problem(rng)
                 for s_line in e_prob["stem"][:2]:
-                    if y_cur > H - bot_safe - fs_p * 2.0:
+                    if y_cur > y_bot - fs_p * 2.0 or len(raw_tokens) > 225:
                         break
-                    # Use authentic English serif/sans font for pure-ASCII English sentences, CJK font if bilingual!
                     has_cjk = any("\u4e00" <= c <= "\u9fff" for c in s_line)
                     use_font = printed_font if has_cjk else en_font
                     wrapped, y_cur, t_cur = _draw_wrapped_text_paragraph(
                         text=f"{q_i + 1}. {s_line}" if s_line == e_prob["stem"][0] and not s_line[0].isdigit() else s_line,
-                        modality="printed", x_start=x_left, y_cur=y_cur, y_max=H - bot_safe - fs_p * 2.0,
+                        modality="printed", x_start=x_left, y_cur=y_cur, y_max=y_bot - fs_p * 1.8,
                         max_x=x_right, font_size=fs_p, line_step=p_step,
                         printed_font=use_font, printed_col=printed_col,
                         hw_profile=hw_profile, hw_pen=hw_pen, canvas=canvas, alpha_printed=alpha_printed,
                         hw_batches=hw_batches, printed_compiler=self.printed_compiler, is_dark=is_dark, rng=rng, t_cur=t_cur,
-                        max_wrap_lines=2,
+                        max_wrap_lines=2, y_bounds=y_bounds,
                     )
                     for toks in wrapped:
                         _append_line(toks, for_markup=True)
-                # Handwritten English/bilingual answer line
-                if e_prob["hw"] and rng.random() < 0.65 and y_cur < H - bot_safe - fs_h:
-                    hw_txt = e_prob["hw"][0][:42]
+                if e_prob["hw"] and rng.random() < 0.70 and y_cur < y_bot - fs_h * 1.2:
+                    hw_txt = e_prob["hw"][0][:40]
                     wrapped, y_cur, t_cur = _draw_wrapped_text_paragraph(
-                        text=hw_txt, modality="handwritten", x_start=x_left + 18.0, y_cur=y_cur + 2.0,
-                        y_max=H - bot_safe - fs_h, max_x=x_right, font_size=fs_h, line_step=fs_h * 1.65,
+                        text=hw_txt, modality="handwritten", x_start=x_left + 16.0, y_cur=y_cur + 2.0,
+                        y_max=y_bot - fs_h * 1.1, max_x=x_right, font_size=fs_h, line_step=fs_h * 1.62,
                         printed_font=printed_font, printed_col=printed_col,
                         hw_profile=hw_profile, hw_pen=hw_pen, canvas=canvas, alpha_printed=alpha_printed,
                         hw_batches=hw_batches, printed_compiler=self.printed_compiler, is_dark=is_dark, rng=rng, t_cur=t_cur,
-                        max_wrap_lines=1,
+                        max_wrap_lines=1, y_bounds=y_bounds,
                     )
                     for toks in wrapped:
                         _append_line(toks, for_markup=True)
@@ -1310,78 +1759,20 @@ class SyntheticDatasetGenerator:
             m_toks, t_cur = self._add_markup_annotations(
                 line_token_groups=line_groups, canvas=canvas, alpha_printed=alpha_printed,
                 alpha_graphics=alpha_graphics, hw_batches=hw_batches, is_dark=is_dark,
-                rng=rng, t_cur=t_cur, W=W, H=H, max_markups=3,
+                rng=rng, t_cur=t_cur, safe_box=safe_box, max_markups=3,
             )
             _append_line(m_toks, for_markup=False)
-            warp_strength = rng.uniform(0.35, 0.90)
+            warp_strength = rng.uniform(0.45, 0.98)
 
         # ======================================================================
-        # REGIME 4: LINED NOTEBOOK HANDWRITING (Messy cursive + neat student homework, matching 151958.png!)
-        # ======================================================================
-        elif kind == "notebook_handwriting":
-            fs_h = rng.uniform(19.0, 34.0)  # Includes smaller dense notebook handwriting like 151958.png!
-            line_step = fs_h * rng.uniform(1.75, 2.20)
-            y_start = float(top_safe)
-            x_nb_left = max(46.0, x_left)
-            x_nb_right = x_right
-
-            nb_im = Image.fromarray(np.clip(canvas, 0, 255).astype(np.uint8), mode="RGB")
-            dr_nb = ImageDraw.Draw(nb_im)
-            rule_col = rng.choice([(172, 198, 224), (168, 208, 192), (186, 196, 210)])
-            for ry in np.arange(y_start + fs_h * 0.96, H - bot_safe, line_step):
-                dr_nb.line([(20, int(ry)), (W - 20, int(ry))], fill=rule_col, width=1)
-            if rng.random() < 0.72:
-                dr_nb.line([(int(x_nb_left - 12), 18), (int(x_nb_left - 12), H - 18)], fill=(224, 152, 152), width=1)
-                dr_nb.line([(20, int(y_start - 12)), (W - 20, int(y_start - 12))], fill=(214, 148, 148), width=2)
-            canvas = np.asarray(nb_im, dtype=np.float32)
-
-            # Emphasize realistic messy/cursive/fast student handwriting styles too!
-            nb_profile = rng.choice(["hand_cursive", "hand_hurried", "student_fast", "hand_neat_slant", "student_neat", "hand_neat", "hand_neat_slim"])
-            hw_pen = resolve_pen_preset(
-                rng.choice(["gel_blue", "ballpoint_blue", "gel_black", "fountain_black", "pencil_gray"]),
-                width_override_px=float(np.clip(fs_h * rng.uniform(0.052, 0.072), 1.5, 3.0)),
-            )
-            r_nb = rng.random()
-            if r_nb < 0.55:
-                p_nb = sample_real_k12_problem(rng)
-                nb_lines = list(p_nb["stem"])[:2] + list(p_nb["hw"])[:2]
-            elif r_nb < 0.75:
-                nb_lines = list(rng.choice(NOTEBOOK_PARAGRAPHS))
-            else:
-                nb_lines = [sample_random_gb2312_line(rng, 14, 24) for _ in range(rng.randint(4, 6))]
-
-            y_cur = y_start
-            for nl in nb_lines:
-                if y_cur + fs_h > H - bot_safe:
-                    break
-                wrapped, y_cur, t_cur = _draw_wrapped_text_paragraph(
-                    text=nl, modality="handwritten", x_start=x_nb_left + rng.uniform(-4.0, 12.0),
-                    y_cur=y_cur, y_max=H - bot_safe, max_x=x_nb_right, font_size=fs_h, line_step=line_step,
-                    printed_font=printed_font, printed_col=printed_col,
-                    hw_profile=nb_profile, hw_pen=hw_pen, canvas=canvas, alpha_printed=alpha_printed,
-                    hw_batches=hw_batches, printed_compiler=self.printed_compiler, is_dark=False, rng=rng, t_cur=t_cur,
-                    max_wrap_lines=2,
-                )
-                for toks in wrapped:
-                    _append_line(toks, for_markup=True)
-
-            m_toks, t_cur = self._add_markup_annotations(
-                line_token_groups=line_groups, canvas=canvas, alpha_printed=alpha_printed,
-                alpha_graphics=alpha_graphics, hw_batches=hw_batches, is_dark=False,
-                rng=rng, t_cur=t_cur, W=W, H=H, max_markups=4,
-            )
-            _append_line(m_toks, for_markup=False)
-            warp_strength = rng.uniform(0.55, 1.05)
-
-        # ======================================================================
-        # REGIME 5: TEXTBOOK TABLE & FILL-IN-THE-BLANK (matching 87153.png!)
+        # REGIME 5: TEXTBOOK TABLE & FILL-IN-THE-BLANK (matching `87153.png`!)
         # ======================================================================
         elif kind == "textbook_table_blank":
             headers, rows = rng.choice(TEXTBOOK_TABLE_SETS)
             n_rows = len(rows) + 1
-            x1_t, x2_t = max(42.0, x_left), x_right
-            y1_t = float(top_safe) + rng.uniform(10.0, 40.0)
-            row_h = min(122.0, (H - bot_safe - y1_t - 10.0) / n_rows)
+            x1_t, x2_t = x_left + 6.0, x_right - 6.0
+            y1_t = y_top + rng.uniform(8.0, 28.0)
+            row_h = min(118.0, (y_bot - y1_t - 10.0) / n_rows)
             y2_t = y1_t + row_h * n_rows
 
             tw = x2_t - x1_t
@@ -1390,10 +1781,10 @@ class SyntheticDatasetGenerator:
             col_xs = [c1, c2]
             row_ys = [y1_t + row_h * r_i for r_i in range(1, n_rows)]
 
-            hdr_tint = rng.choice([(228, 196, 178), (192, 214, 236), (198, 226, 206)])
+            hdr_tint = rng.choice([(230, 198, 180), (194, 216, 238), (200, 228, 208)])
             canvas[int(y1_t) : int(y1_t + row_h), int(x1_t) : int(x2_t)] = np.array(hdr_tint, dtype=np.float32)
 
-            grid_col = (96, 98, 108)
+            grid_col = (92, 96, 106)
             g_tbl, t_cur = build_table_grid(x1_t, y1_t, x2_t, y2_t, col_xs, row_ys, grid_col, t_cur, width_px=1.6)
             tbl_toks = []
             for g in g_tbl:
@@ -1401,18 +1792,19 @@ class SyntheticDatasetGenerator:
                 tbl_toks.append(_graphic_token_to_raw(g))
             _append_line(tbl_toks, for_markup=False)
 
-            fs_p = float(np.clip(row_h * 0.23, 16.0, 26.0))
+            fs_p = float(np.clip(min(row_h * 0.24, tw * 0.032), 14.5, 24.0))
             fs_h = fs_p * 1.12
-            hw_pen = resolve_pen_preset(rng.choice(["gel_black", "gel_blue", "pencil_gray"]), width_override_px=2.0)
-            cell_bounds = [(x1_t + 10, c1 - 8), (c1 + 10, c2 - 8), (c2 + 10, x2_t - 8)]
+            hw_pen = _sample_hw_pen(rng, width_px=float(np.clip(fs_h * 0.075, 1.5, 2.4)), is_dark=False, force_pencil_prob=0.35)
+            cell_bounds = [(x1_t + 8, c1 - 6), (c1 + 8, c2 - 6), (c2 + 8, x2_t - 6)]
 
             hdr_toks = []
             for col_i, h_txt in enumerate(headers):
                 lt, _, t_cur, _ = _draw_text_span_onto_canvas(
-                    text=h_txt, modality="printed", x_start=cell_bounds[col_i][0] + 10, baseline_y=y1_t + row_h * 0.62,
-                    max_x=cell_bounds[col_i][1], font_size=fs_p + 2, printed_font=printed_font, printed_col=printed_col,
+                    text=h_txt, modality="printed", x_start=cell_bounds[col_i][0] + 6, baseline_y=y1_t + row_h * 0.62,
+                    max_x=cell_bounds[col_i][1], font_size=fs_p + 1.5, printed_font=printed_font, printed_col=printed_col,
                     hw_profile=hw_profile, hw_pen=hw_pen, canvas=canvas, alpha_printed=alpha_printed,
                     hw_batches=hw_batches, printed_compiler=self.printed_compiler, is_dark=False, rng=rng, t_cur=t_cur,
+                    y_bounds=y_bounds,
                 )
                 hdr_toks.extend(lt)
             _append_line(hdr_toks, for_markup=True)
@@ -1427,6 +1819,7 @@ class SyntheticDatasetGenerator:
                         printed_font=printed_font, printed_col=printed_col,
                         hw_profile=hw_profile, hw_pen=hw_pen, canvas=canvas, alpha_printed=alpha_printed,
                         hw_batches=hw_batches, printed_compiler=self.printed_compiler, is_dark=False, rng=rng, t_cur=t_cur,
+                        y_bounds=y_bounds,
                     )
                     row_toks.extend(lt)
                 _append_line(row_toks, for_markup=True)
@@ -1434,33 +1827,163 @@ class SyntheticDatasetGenerator:
             m_toks, t_cur = self._add_markup_annotations(
                 line_token_groups=line_groups, canvas=canvas, alpha_printed=alpha_printed,
                 alpha_graphics=alpha_graphics, hw_batches=hw_batches, is_dark=False,
-                rng=rng, t_cur=t_cur, W=W, H=H, max_markups=3,
+                rng=rng, t_cur=t_cur, safe_box=safe_box, max_markups=3,
             )
             _append_line(m_toks, for_markup=False)
-            warp_strength = rng.uniform(0.45, 0.90)
+            warp_strength = rng.uniform(0.50, 1.00)
 
         # ======================================================================
-        # REGIME 6: DIGITAL APP / TABLET / MOBILE-PDF SCREENSHOT (matching 10512.jpeg & 155162.png!)
+        # REGIME 6: CLUTTERED SMALL-PRINT MULTI-QUESTION PHOTO (matching `118088`, `136528`, `4803`, `65912`!)
+        # ======================================================================
+        elif kind == "cluttered_small_multi_q":
+            fs_p = float(np.clip(min(safe_w / 32.0, safe_h / 28.0) * rng.uniform(0.92, 1.16), 14.5, 20.5))
+            p_step = fs_p * rng.uniform(1.48, 1.76)
+            hw_pen = _sample_hw_pen(rng, width_px=float(np.clip(fs_p * 0.08, 1.3, 2.2)), is_dark=False, force_pencil_prob=0.35)
+            y_cur = y_top + safe_h * rng.uniform(0.0, 0.06)
+
+            target_fill_y = y_top + safe_h * rng.uniform(0.65, 0.86)
+            for _q_idx in range(6):
+                if y_cur > min(y_bot - fs_p * 3.0, target_fill_y) or len(raw_tokens) > 215:
+                    break
+                if rng.random() < 0.30:
+                    pre, ans, suf = rng.choice(FILL_IN_BLANK_ITEMS)
+                    btoks, t_cur = _draw_fill_in_blank_line(
+                        prefix=pre, answer=ans, suffix=suf, x_start=x_left, baseline_y=y_cur + fs_p * 0.92,
+                        max_x=x_right, font_size=fs_p, printed_font=printed_font, printed_col=printed_col,
+                        hw_profile=hw_profile, hw_pen=hw_pen, canvas=canvas, alpha_printed=alpha_printed,
+                        alpha_graphics=alpha_graphics, hw_batches=hw_batches, printed_compiler=self.printed_compiler,
+                        is_dark=False, rng=rng, t_cur=t_cur, y_bounds=y_bounds,
+                    )
+                    _append_line(btoks, for_markup=True)
+                    y_cur += p_step * 1.35
+                else:
+                    prob = sample_real_k12_problem(rng)
+                    for s_line in prob["stem"][:2]:
+                        if y_cur > y_bot - fs_p * 2.0 or len(raw_tokens) > 215:
+                            break
+                        wrapped, y_cur, t_cur = _draw_wrapped_text_paragraph(
+                            text=s_line, modality="printed", x_start=x_left, y_cur=y_cur, y_max=y_bot - fs_p * 1.8,
+                            max_x=x_right, font_size=fs_p, line_step=p_step,
+                            printed_font=printed_font, printed_col=printed_col,
+                            hw_profile=hw_profile, hw_pen=hw_pen, canvas=canvas, alpha_printed=alpha_printed,
+                            hw_batches=hw_batches, printed_compiler=self.printed_compiler, is_dark=False, rng=rng, t_cur=t_cur,
+                            max_wrap_lines=2, y_bounds=y_bounds,
+                        )
+                        for toks in wrapped:
+                            _append_line(toks, for_markup=True)
+                    # Crowded short student scratch-work right beneath the printed question!
+                    if prob["hw"] and rng.random() < 0.65 and y_cur < y_bot - fs_p * 1.8 and len(raw_tokens) < 225:
+                        wrapped_h, y_cur, t_cur = _draw_wrapped_text_paragraph(
+                            text=prob["hw"][0][:28], modality="handwritten", x_start=x_left + 14.0,
+                            y_cur=y_cur, y_max=y_bot - fs_p * 1.4, max_x=x_right, font_size=fs_p * 1.15, line_step=p_step * 1.1,
+                            printed_font=printed_font, printed_col=printed_col,
+                            hw_profile=hw_profile, hw_pen=hw_pen, canvas=canvas, alpha_printed=alpha_printed,
+                            hw_batches=hw_batches, printed_compiler=self.printed_compiler, is_dark=False, rng=rng, t_cur=t_cur,
+                            max_wrap_lines=1, y_bounds=y_bounds,
+                        )
+                        for toks in wrapped_h:
+                            _append_line(toks, for_markup=True)
+                y_cur += fs_p * rng.uniform(0.7, 1.3)
+
+            if (y_bot - y_cur) > 155 and rng.random() < 0.65:
+                diag_w = min(safe_w - 30.0, rng.uniform(175.0, 260.0))
+                diag_h = min(y_bot - y_cur - 12.0, rng.uniform(135.0, 195.0))
+                dx0 = rng.uniform(x_left + 12.0, max(x_left + 14.0, x_right - diag_w - 12.0))
+                dtoks, t_cur = self._draw_diagram_in_box(
+                    diag_box=(dx0, y_cur + 6.0, dx0 + diag_w, y_cur + 6.0 + diag_h),
+                    is_hw_diag=False, diag_col=printed_col, curve_col=printed_col, prefer_geometry=0.65,
+                    printed_font=printed_font, hw_profile=hw_profile, hw_pen=hw_pen,
+                    canvas=canvas, alpha_printed=alpha_printed, alpha_graphics=alpha_graphics,
+                    hw_batches=hw_batches, is_dark=False, rng=rng, t_cur=t_cur, safe_box=safe_box,
+                )
+                _append_line(dtoks, for_markup=False)
+
+            m_toks, t_cur = self._add_markup_annotations(
+                line_token_groups=line_groups, canvas=canvas, alpha_printed=alpha_printed,
+                alpha_graphics=alpha_graphics, hw_batches=hw_batches, is_dark=False,
+                rng=rng, t_cur=t_cur, safe_box=safe_box, max_markups=3,
+            )
+            _append_line(m_toks, for_markup=False)
+            warp_strength = rng.uniform(0.65, 1.15)
+
+        # ======================================================================
+        # REGIME 7: PHONE PHOTOGRAPHING A LAPTOP / TABLET SCREEN (`1332.jpeg`, `41491.png`, `61197.jpeg`!)
+        # ======================================================================
+        elif kind == "screen_photo":
+            fs_p = float(np.clip(min(safe_w / 30.0, safe_h / 24.0) * rng.uniform(0.85, 1.12), 15.0, 24.0))
+            accent_col = rng.choice(HEADER_ACCENT_COLORS)
+            hw_pen = _sample_hw_pen(rng, width_px=2.0, is_dark=False)
+            y_cur = y_top
+
+            hdr = rng.choice(["高途智学 · 【综合练习】", "变式训练：函数与几何综合", "每日一题 · 在线作业", "Unit 5 Grammar Practice"])
+            th, _, t_cur, _ = _draw_text_span_onto_canvas(
+                text=hdr, modality="printed", x_start=x_left, baseline_y=y_cur + fs_p * 0.9,
+                max_x=x_right, font_size=fs_p + 2.0, printed_font=printed_font, printed_col=accent_col,
+                hw_profile=hw_profile, hw_pen=hw_pen, canvas=canvas, alpha_printed=alpha_printed,
+                hw_batches=hw_batches, printed_compiler=self.printed_compiler, is_dark=False, rng=rng, t_cur=t_cur,
+                y_bounds=y_bounds,
+            )
+            _append_line(th, for_markup=True)
+            y_cur += fs_p * 1.95
+
+            if rng.random() < 0.45:
+                prob = sample_real_english_problem(rng)
+                use_en = True
+            else:
+                prob = sample_real_k12_problem(rng)
+                use_en = False
+
+            for s_line in prob["stem"][:4]:
+                if y_cur > y_bot - 190 or len(raw_tokens) > 205:
+                    break
+                has_cjk = any("\u4e00" <= c <= "\u9fff" for c in s_line)
+                uf = printed_font if (has_cjk or not use_en) else en_font
+                wrapped, y_cur, t_cur = _draw_wrapped_text_paragraph(
+                    text=s_line, modality="printed", x_start=x_left, y_cur=y_cur, y_max=y_bot - 180,
+                    max_x=x_right, font_size=fs_p, line_step=fs_p * 1.62,
+                    printed_font=uf, printed_col=(28, 32, 40),
+                    hw_profile=hw_profile, hw_pen=hw_pen, canvas=canvas, alpha_printed=alpha_printed,
+                    hw_batches=hw_batches, printed_compiler=self.printed_compiler, is_dark=False, rng=rng, t_cur=t_cur,
+                    max_wrap_lines=2, y_bounds=y_bounds,
+                )
+                for toks in wrapped:
+                    _append_line(toks, for_markup=True)
+
+            if (y_bot - y_cur) > 165 and rng.random() < 0.65:
+                diag_h = min(230.0, y_bot - y_cur - 16.0)
+                diag_w = min(safe_w - 30.0, rng.uniform(220.0, 380.0))
+                dtoks, t_cur = self._draw_diagram_in_box(
+                    diag_box=(x_left + 16.0, y_cur + 8.0, x_left + 16.0 + diag_w, y_cur + 8.0 + diag_h),
+                    is_hw_diag=False, diag_col=(28, 32, 40), curve_col=accent_col, prefer_geometry=0.52,
+                    printed_font=printed_font, hw_profile=hw_profile, hw_pen=hw_pen,
+                    canvas=canvas, alpha_printed=alpha_printed, alpha_graphics=alpha_graphics,
+                    hw_batches=hw_batches, is_dark=False, rng=rng, t_cur=t_cur, safe_box=safe_box,
+                )
+                _append_line(dtoks, for_markup=False)
+            warp_strength = rng.uniform(0.35, 0.80)
+
+        # ======================================================================
+        # REGIME 8: DIGITAL APP / TABLET / MOBILE-PDF SCREENSHOT (4% retention for `10512.jpeg`, `155162.png`)
         # ======================================================================
         elif kind == "digital_screenshot":
             prob = sample_real_k12_problem(rng)
             accent_col = rng.choice(HEADER_ACCENT_COLORS)
-            fs_p = rng.uniform(15.0, 26.0) if border_mode == "mobile_pdf" else rng.uniform(18.0, 26.0)
-            hw_pen = resolve_pen_preset(rng.choice(["gel_red", "gel_blue"]), width_override_px=2.3)
-            y_cur = float(top_safe)
+            fs_p = rng.uniform(15.0, 24.0) if border_mode == "mobile_pdf" else rng.uniform(18.0, 25.0)
+            hw_pen = resolve_pen_preset(rng.choice(["gel_red", "gel_blue"]), width_override_px=2.2)
+            y_cur = y_top
 
-            hdr = rng.choice(["变式四：平面向量共线定理的推论", "母题类型一：函数的认识", "典例精讲：二次函数与几何综合", "高频易错题专项训练", "考点突破：受力分析与图像"])
+            hdr = rng.choice(["变式四：平面向量共线定理的推论", "母题类型一：函数的认识", "典例精讲：二次函数与几何综合", "高频易错题专项训练"])
             toks_h, _, t_cur, _ = _draw_text_span_onto_canvas(
                 text=hdr, modality="printed", x_start=x_left, baseline_y=y_cur + fs_p * 0.9,
                 max_x=x_right, font_size=fs_p + 2, printed_font=printed_font, printed_col=accent_col,
                 hw_profile=hw_profile, hw_pen=hw_pen, canvas=canvas, alpha_printed=alpha_printed,
                 hw_batches=hw_batches, printed_compiler=self.printed_compiler, is_dark=False, rng=rng, t_cur=t_cur,
+                y_bounds=y_bounds,
             )
             _append_line(toks_h, for_markup=True)
             y_cur += fs_p * 1.90
 
-            # 35% draw an authentic 2D stacked fraction line right in the app screenshot (like 10512.jpeg!)
-            if rng.random() < 0.35 and y_cur < H - bot_safe - 160:
+            if rng.random() < 0.40 and y_cur < y_bot - 170:
                 pre, num, den, suf = rng.choice(MATH_2D_FRACTIONS)
                 ftoks, t_cur = _draw_2d_fraction_line(
                     prefix=pre, num=num, den=den, suffix=suf, modality="printed",
@@ -1468,166 +1991,102 @@ class SyntheticDatasetGenerator:
                     printed_font=printed_font, printed_col=(28, 30, 36), hw_profile=hw_profile, hw_pen=hw_pen,
                     canvas=canvas, alpha_printed=alpha_printed, alpha_graphics=alpha_graphics,
                     hw_batches=hw_batches, printed_compiler=self.printed_compiler, is_dark=False, rng=rng, t_cur=t_cur,
+                    y_bounds=y_bounds,
                 )
                 _append_line(ftoks, for_markup=False)
-                y_cur += fs_p * 2.5
+                y_cur += fs_p * 2.45
 
             for s_line in prob["stem"][:3]:
-                if y_cur > H - bot_safe - 220:
+                if y_cur > y_bot - 190:
                     break
                 wrapped, y_cur, t_cur = _draw_wrapped_text_paragraph(
-                    text=s_line, modality="printed", x_start=x_left, y_cur=y_cur, y_max=H - bot_safe - 210,
-                    max_x=x_right, font_size=fs_p, line_step=fs_p * 1.62,
+                    text=s_line, modality="printed", x_start=x_left, y_cur=y_cur, y_max=y_bot - 180,
+                    max_x=x_right, font_size=fs_p, line_step=fs_p * 1.60,
                     printed_font=printed_font, printed_col=(28, 30, 36),
                     hw_profile=hw_profile, hw_pen=hw_pen, canvas=canvas, alpha_printed=alpha_printed,
                     hw_batches=hw_batches, printed_compiler=self.printed_compiler, is_dark=False, rng=rng, t_cur=t_cur,
-                    max_wrap_lines=2,
+                    max_wrap_lines=2, y_bounds=y_bounds,
                 )
                 for toks in wrapped:
                     _append_line(toks, for_markup=True)
 
-            if (H - bot_safe - y_cur) > 175:
-                diag_h = min(260.0, H - bot_safe - y_cur - 28.0)
-                diag_w = min(x_right - x_left - 40.0, rng.uniform(240.0, 410.0))
-                diag_box = (x_left + 24.0, y_cur + 10.0, x_left + 24.0 + diag_w, y_cur + 10.0 + diag_h)
-                if rng.random() < 0.52:
-                    g_list, lbls, t_cur = build_geometry_diagram(diag_box, rng, t_cur, is_handwritten=False, color_rgb=(28, 30, 36))
-                else:
-                    g_list, lbls, t_cur = build_function_graph(diag_box, rng, t_cur, is_handwritten=False, axis_color=(28, 30, 36), curve_color=accent_col)
-                diag_toks = []
-                for g in g_list:
-                    _draw_graphic_strokes_aa(canvas, alpha_graphics, g["strokes"], g["color_rgb"], False)
-                    diag_toks.append(_graphic_token_to_raw(g))
-                for lb in lbls:
-                    lt, _, t_cur, _ = _draw_text_span_onto_canvas(
-                        text=lb["text"], modality="printed", x_start=lb["xy"][0], baseline_y=lb["xy"][1] + lb["font_size"] * 0.85,
-                        max_x=W - 24.0, font_size=lb["font_size"], printed_font=printed_font, printed_col=lb["color_rgb"],
-                        hw_profile=hw_profile, hw_pen=hw_pen, canvas=canvas, alpha_printed=alpha_printed,
-                        hw_batches=hw_batches, printed_compiler=self.printed_compiler, is_dark=False, rng=rng, t_cur=t_cur,
-                    )
-                    diag_toks.extend(lt)
-                _append_line(diag_toks, for_markup=False)
+            if (y_bot - y_cur) > 165:
+                diag_h = min(245.0, y_bot - y_cur - 16.0)
+                diag_w = min(safe_w - 30.0, rng.uniform(230.0, 390.0))
+                dtoks, t_cur = self._draw_diagram_in_box(
+                    diag_box=(x_left + 18.0, y_cur + 8.0, x_left + 18.0 + diag_w, y_cur + 8.0 + diag_h),
+                    is_hw_diag=False, diag_col=(28, 30, 36), curve_col=accent_col, prefer_geometry=0.52,
+                    printed_font=printed_font, hw_profile=hw_profile, hw_pen=hw_pen,
+                    canvas=canvas, alpha_printed=alpha_printed, alpha_graphics=alpha_graphics,
+                    hw_batches=hw_batches, is_dark=False, rng=rng, t_cur=t_cur, safe_box=safe_box,
+                )
+                _append_line(dtoks, for_markup=False)
 
-            if rng.random() < 0.50:
+            if rng.random() < 0.45:
                 m_toks, t_cur = self._add_markup_annotations(
                     line_token_groups=line_groups, canvas=canvas, alpha_printed=alpha_printed,
                     alpha_graphics=alpha_graphics, hw_batches=hw_batches, is_dark=False,
-                    rng=rng, t_cur=t_cur, W=W, H=H, max_markups=3,
+                    rng=rng, t_cur=t_cur, safe_box=safe_box, max_markups=3,
                 )
                 _append_line(m_toks, for_markup=False)
             warp_strength = 0.0
 
         # ======================================================================
-        # REGIME 7: CLUTTERED MICRO-PRINT MULTI-QUESTION PHOTO (matching 136528 / 143178 / 4803 / 118088!)
-        # ======================================================================
-        elif kind == "cluttered_small_multi_q":
-            fs_p = rng.uniform(13.0, 18.5)  # True smartphone full-page small-print regime!
-            p_step = fs_p * rng.uniform(1.48, 1.75)
-            hw_pen = resolve_pen_preset(hw_pen_id, width_override_px=float(np.clip(fs_p * 0.075, 1.3, 2.2)))
-            # Start anywhere from 10% to 28% down the page (after desk/eraser/pen clutter!)
-            y_cur = H * rng.uniform(0.11, 0.26)
-
-            for q_idx in range(rng.randint(2, 3)):
-                if y_cur > H - bot_safe - fs_p * 3.0 or len(raw_tokens) > 210:
-                    break
-                prob = sample_real_k12_problem(rng)
-                for s_line in prob["stem"][:2]:
-                    if y_cur > H - bot_safe - fs_p * 2.0 or len(raw_tokens) > 220:
-                        break
-                    wrapped, y_cur, t_cur = _draw_wrapped_text_paragraph(
-                        text=s_line, modality="printed", x_start=x_left, y_cur=y_cur, y_max=H - bot_safe - fs_p * 2.0,
-                        max_x=x_right, font_size=fs_p, line_step=p_step,
-                        printed_font=printed_font, printed_col=printed_col,
-                        hw_profile=hw_profile, hw_pen=hw_pen, canvas=canvas, alpha_printed=alpha_printed,
-                        hw_batches=hw_batches, printed_compiler=self.printed_compiler, is_dark=False, rng=rng, t_cur=t_cur,
-                        max_wrap_lines=2,
-                    )
-                    for toks in wrapped:
-                        _append_line(toks, for_markup=True)
-                y_cur += fs_p * rng.uniform(0.9, 1.8)
-
-            # Optional small geometry diagram at bottom (like Q8 in 136528.png!)
-            if (H - bot_safe - y_cur) > 160 and rng.random() < 0.65:
-                diag_w = min(x_right - x_left - 40.0, rng.uniform(180.0, 260.0))
-                diag_h = min(H - bot_safe - y_cur - 20.0, rng.uniform(140.0, 195.0))
-                dx0 = rng.uniform(x_left + 16.0, max(x_left + 18.0, x_right - diag_w - 16.0))
-                diag_box = (dx0, y_cur + 6.0, dx0 + diag_w, y_cur + 6.0 + diag_h)
-                g_list, lbls, t_cur = build_geometry_diagram(diag_box, rng, t_cur, is_handwritten=False, color_rgb=printed_col)
-                diag_toks = []
-                for g in g_list:
-                    _draw_graphic_strokes_aa(canvas, alpha_graphics, g["strokes"], g["color_rgb"], False)
-                    diag_toks.append(_graphic_token_to_raw(g))
-                for lb in lbls:
-                    lt, _, t_cur, _ = _draw_text_span_onto_canvas(
-                        text=lb["text"], modality="printed", x_start=lb["xy"][0], baseline_y=lb["xy"][1] + lb["font_size"] * 0.85,
-                        max_x=W - 14.0, font_size=lb["font_size"], printed_font=printed_font, printed_col=lb["color_rgb"],
-                        hw_profile=hw_profile, hw_pen=hw_pen, canvas=canvas, alpha_printed=alpha_printed,
-                        hw_batches=hw_batches, printed_compiler=self.printed_compiler, is_dark=False, rng=rng, t_cur=t_cur,
-                    )
-                    diag_toks.extend(lt)
-                _append_line(diag_toks, for_markup=False)
-
-            m_toks, t_cur = self._add_markup_annotations(
-                line_token_groups=line_groups, canvas=canvas, alpha_printed=alpha_printed,
-                alpha_graphics=alpha_graphics, hw_batches=hw_batches, is_dark=False,
-                rng=rng, t_cur=t_cur, W=W, H=H, max_markups=3,
-            )
-            _append_line(m_toks, for_markup=False)
-            warp_strength = rng.uniform(0.65, 1.15)
-
-        # ======================================================================
-        # REGIME 8: LARGE/WIDE-SPAN + REPEATED-CHAR STRESS + 3,755 GB2312 VOCAB BOOSTER
+        # REGIME 9: LARGE/WIDE-SPAN + REPEATED-CHAR STRESS + FULL 3,755 GB2312 VOCAB BOOSTER (3%)
         # ======================================================================
         else:
             sub = rng.random()
-            if sub < 0.45:
-                fs = rng.uniform(28.0, 42.0)
-                hw_pen = resolve_pen_preset(hw_pen_id, color_override=hw_col_override, width_override_px=float(np.clip(fs * 0.06, 1.8, 3.2)))
-                y_cur = rng.uniform(64.0, 110.0)
-                for _ in range(rng.randint(4, 6)):
-                    if y_cur + fs > H - 70:
+            if sub < 0.55:
+                fs = rng.uniform(24.0, 36.0)
+                hw_pen = _sample_hw_pen(rng, width_px=float(np.clip(fs * 0.06, 1.6, 3.0)), is_dark=is_dark)
+                y_cur = y_top
+                for _ in range(rng.randint(5, 7)):
+                    if y_cur + fs > y_bot:
                         break
                     txt = sample_random_gb2312_line(rng, 12, 22)
                     mod = rng.choice(["printed", "handwritten"])
                     toks, _, t_cur, _ = _draw_text_span_onto_canvas(
-                        text=txt, modality=mod, x_start=rng.uniform(46.0, 74.0), baseline_y=y_cur + fs * 0.9,
-                        max_x=W - 46.0, font_size=fs, printed_font=printed_font, printed_col=printed_col,
+                        text=txt, modality=mod, x_start=x_left, baseline_y=y_cur + fs * 0.9,
+                        max_x=x_right, font_size=fs, printed_font=printed_font, printed_col=printed_col,
                         hw_profile=hw_profile, hw_pen=hw_pen, canvas=canvas, alpha_printed=alpha_printed,
                         hw_batches=hw_batches, printed_compiler=self.printed_compiler, is_dark=is_dark, rng=rng, t_cur=t_cur,
+                        y_bounds=y_bounds,
                     )
                     _append_line(toks, for_markup=True)
-                    y_cur += fs * rng.uniform(1.85, 2.25)
-            elif sub < 0.72:
-                fs = rng.uniform(86.0, 195.0)
-                hw_pen = resolve_pen_preset(hw_pen_id, color_override=hw_col_override, width_override_px=float(np.clip(fs * 0.048, 3.2, 8.0)))
+                    y_cur += fs * rng.uniform(1.75, 2.15)
+            elif sub < 0.80:
+                fs = rng.uniform(76.0, 165.0)
+                hw_pen = _sample_hw_pen(rng, width_px=float(np.clip(fs * 0.048, 3.0, 7.5)), is_dark=is_dark)
                 txt = "".join(rng.choice(GB2312_L1_POOL + "0123456789x=+") for _ in range(rng.randint(2, 4)))
                 mod = rng.choice(["printed", "handwritten"])
-                y_cur = rng.uniform(140.0, H * 0.50)
+                y_cur = y_top + safe_h * rng.uniform(0.18, 0.42)
                 toks, _, t_cur, _ = _draw_text_span_onto_canvas(
-                    text=txt, modality=mod, x_start=rng.uniform(55.0, 110.0), baseline_y=y_cur + fs * 0.85,
-                    max_x=W - 55.0, font_size=fs, printed_font=printed_font, printed_col=printed_col,
+                    text=txt, modality=mod, x_start=x_left + 12.0, baseline_y=y_cur + fs * 0.85,
+                    max_x=x_right - 12.0, font_size=fs, printed_font=printed_font, printed_col=printed_col,
                     hw_profile=hw_profile, hw_pen=hw_pen, canvas=canvas, alpha_printed=alpha_printed,
                     hw_batches=hw_batches, printed_compiler=self.printed_compiler, is_dark=is_dark, rng=rng, t_cur=t_cur,
-                    aspect_override=rng.uniform(1.05, 1.60) if mod == "handwritten" else None,
+                    aspect_override=rng.uniform(1.05, 1.50) if mod == "handwritten" else None,
+                    y_bounds=y_bounds,
                 )
                 _append_line(toks, for_markup=True)
             else:
                 p_lines = sample_full_page_spec(rng) if (H >= 640 and rng.random() < 0.6) else [[(rng.choice(REPEATED_STRESS_LINES), rng.choice(["printed", "handwritten"]))]]
-                return self._generate_custom_lines_page(seed, p_lines, W, H, rng, add_markups=True, warp_strength=rng.uniform(0.0, 0.75))
+                return self._generate_custom_lines_page(seed, p_lines, W, H, rng, add_markups=True, warp_strength=rng.uniform(0.30, 0.85))
 
             m_toks, t_cur = self._add_markup_annotations(
                 line_token_groups=line_groups, canvas=canvas, alpha_printed=alpha_printed,
                 alpha_graphics=alpha_graphics, hw_batches=hw_batches, is_dark=is_dark,
-                rng=rng, t_cur=t_cur, W=W, H=H, max_markups=3,
+                rng=rng, t_cur=t_cur, safe_box=safe_box, max_markups=3,
             )
             _append_line(m_toks, for_markup=False)
-            warp_strength = rng.uniform(0.0, 0.85)
+            warp_strength = rng.uniform(0.35, 0.90)
 
         return self._finalize_and_warp(
             canvas=canvas, alpha_printed=alpha_printed, alpha_graphics=alpha_graphics,
             hw_batches=hw_batches, raw_tokens=raw_tokens, highlighter_spans=highlighter_spans,
-            theme=theme, kind=kind, is_screenshot=is_screenshot, warp_strength=warp_strength,
-            rng=rng, seed=seed, border_mode=border_mode, out_canvas_size=out_size,
+            theme=theme, kind=kind, is_screenshot=is_screenshot, is_screen_photo=is_screen_photo,
+            warp_strength=warp_strength, rng=rng, seed=seed, border_mode=border_mode,
+            blender_scene=blender_scene, add_watermark=add_watermark,
         )
 
     def _generate_custom_lines_page(
@@ -1654,8 +2113,8 @@ class SyntheticDatasetGenerator:
 
         n_lines = max(1, len(page_lines))
         max_ch = max(1, max(sum(len(t.replace(" ", "")) for t, _ in segs) for segs in page_lines))
-        base_fs = float(np.clip(min((W - 90.0) / max(1.0, max_ch * 0.96), (H - 110.0) / max(1.0, n_lines * 2.0)), 24.0, 54.0))
-        hw_pen = resolve_pen_preset(rng.choice(["gel_blue", "gel_black", "fountain_black"]), width_override_px=float(np.clip(base_fs * 0.06, 1.8, 3.0)))
+        base_fs = float(np.clip(min((W - 90.0) / max(1.0, max_ch * 0.96), (H - 110.0) / max(1.0, n_lines * 2.0)), 22.0, 52.0))
+        hw_pen = _sample_hw_pen(rng, width_px=float(np.clip(base_fs * 0.06, 1.6, 3.0)), is_dark=False)
 
         y_start = 58.0 if n_lines > 1 else max(60.0, (H - base_fs) * 0.45)
         line_step = max(base_fs * 1.95, (H - 120.0) / max(1, n_lines))
@@ -1690,7 +2149,7 @@ class SyntheticDatasetGenerator:
             m_toks, t_cur = self._add_markup_annotations(
                 line_token_groups=line_groups, canvas=canvas, alpha_printed=alpha_printed,
                 alpha_graphics=alpha_graphics, hw_batches=hw_batches, is_dark=is_dark,
-                rng=rng, t_cur=t_cur, W=W, H=H, max_markups=3,
+                rng=rng, t_cur=t_cur, safe_box=(44.0, 44.0, W - 44.0, H - 44.0), max_markups=3,
             )
             if m_toks:
                 raw_tokens.append(nl_tok)
@@ -1699,8 +2158,8 @@ class SyntheticDatasetGenerator:
         return self._finalize_and_warp(
             canvas=canvas, alpha_printed=alpha_printed, alpha_graphics=alpha_graphics,
             hw_batches=hw_batches, raw_tokens=raw_tokens, highlighter_spans=[],
-            theme=theme, kind="custom", is_screenshot=(warp_strength == 0.0), warp_strength=warp_strength,
-            rng=rng, seed=seed,
+            theme=theme, kind="custom", is_screenshot=(warp_strength == 0.0), is_screen_photo=False,
+            warp_strength=warp_strength, rng=rng, seed=seed,
         )
 
     def generate_line_sample(self, seed: int, segments: list[tuple[str, str]] | None = None) -> dict[str, Any]:
@@ -1714,11 +2173,12 @@ class SyntheticDatasetGenerator:
         page_lines: list[list[tuple[str, str]]] | None = None,
         page_width: int = 1024,
         page_height: int = 1024,
+        split: str = "val",
     ) -> dict[str, Any]:
         if page_lines is None:
-            res = self.generate_full_image_sample(seed=seed, canvas_width=page_width, canvas_height=page_height)
+            res = self.generate_full_image_sample(seed=seed, canvas_width=page_width, canvas_height=page_height, split=split)
         else:
-            res = self.generate_full_image_sample(seed=seed, page_lines=page_lines, canvas_width=page_width, canvas_height=page_height)
+            res = self.generate_full_image_sample(seed=seed, page_lines=page_lines, canvas_width=page_width, canvas_height=page_height, split=split)
         res["chars"] = [
             {"char": t["char"], "modality": t["modality"], "center_norm": t["center_norm"]}
             for t in res["tokens"]
@@ -1730,10 +2190,10 @@ class SyntheticDatasetGenerator:
         self,
         out_dir: str | Path,
         *,
-        num_train: int = 36000,
+        num_train: int = 45000,
         num_val: int = 300,
         num_pages: int = 16,
-        base_seed: int = 3026,
+        base_seed: int = 7026,
         num_workers: int = 48,
     ) -> dict[str, Any]:
         t0 = time.time()
@@ -1743,6 +2203,10 @@ class SyntheticDatasetGenerator:
 
         workers = max(1, min(int(num_workers), mp.cpu_count()))
         canvas_size = self.roi_width
+        # Pre-warm compact Blender scene index caches once in parent so spawned workers load in <0.1s!
+        if self.blender_photo_ratio > 0.0:
+            self._get_blender_pool("train")
+            self._get_blender_pool("val")
 
         def _write_split(split: str, count: int, seed_offset: int) -> list[dict[str, Any]]:
             tasks = [(split, i, base_seed + seed_offset + i) for i in range(count)]
@@ -1750,8 +2214,16 @@ class SyntheticDatasetGenerator:
             manifest_path = out_path / f"{split}_manifest.jsonl"
             t_sp = time.time()
 
+            init_args = (
+                str(out_path),
+                canvas_size,
+                self.pen3d_cfg.num_points,
+                self.pen3d_cfg.arcsinh_tau,
+                self.blender_photo_ratio,
+                str(self.dewarp_root),
+            )
             if workers <= 1:
-                _init_worker(str(out_path), canvas_size, self.pen3d_cfg.num_points, self.pen3d_cfg.arcsinh_tau)
+                _init_worker(*init_args)
                 with manifest_path.open("w", encoding="utf-8") as mf:
                     for idx, task in enumerate(tasks):
                         rec = _worker_generate_one(task)
@@ -1759,14 +2231,10 @@ class SyntheticDatasetGenerator:
                             mf.write(json.dumps(rec, ensure_ascii=False) + "\n")
                             records.append(rec)
                         if (idx + 1) % 500 == 0 or idx + 1 == count:
-                            print(f"[DataGen V5] {split}: {idx + 1}/{count} ({time.time()-t_sp:.1f}s)", flush=True)
+                            print(f"[DataGen V7] {split}: {idx + 1}/{count} ({time.time() - t_sp:.1f}s)", flush=True)
             else:
                 ctx = mp.get_context("spawn")
-                with ctx.Pool(
-                    processes=workers,
-                    initializer=_init_worker,
-                    initargs=(str(out_path), canvas_size, self.pen3d_cfg.num_points, self.pen3d_cfg.arcsinh_tau),
-                ) as pool:
+                with ctx.Pool(processes=workers, initializer=_init_worker, initargs=init_args) as pool:
                     with manifest_path.open("w", encoding="utf-8") as mf:
                         done = 0
                         for rec in pool.imap(_worker_generate_one, tasks, chunksize=24):
@@ -1777,7 +2245,7 @@ class SyntheticDatasetGenerator:
                             if done % 2000 == 0 or done == count:
                                 rate = done / max(0.1, time.time() - t_sp)
                                 print(
-                                    f"[DataGen V5] {split}: {done}/{count} ({rate:.1f} imgs/s, {time.time()-t_sp:.1f}s)",
+                                    f"[DataGen V7] {split}: {done}/{count} ({rate:.1f} imgs/s, {time.time() - t_sp:.1f}s)",
                                     flush=True,
                                 )
             return records
@@ -1786,11 +2254,10 @@ class SyntheticDatasetGenerator:
         val_recs = _write_split("val", num_val, 400_000)
 
         page_recs: list[dict[str, Any]] = []
-        # Diverse held-out showcase pages spanning ALL 7 real-world + diagram + English + micro-print regimes!
         page_kinds = [
-            "real_exam_question", "diagram_math_problem", "english_and_bilingual",
-            "notebook_handwriting", "textbook_table_blank", "digital_screenshot",
-            "cluttered_small_multi_q",
+            "real_exam_question", "diagram_math_problem", "notebook_handwriting",
+            "english_and_bilingual", "textbook_table_blank", "cluttered_small_multi_q",
+            "screen_photo", "digital_screenshot",
         ]
         for p_idx in range(num_pages):
             if p_idx < 2:
@@ -1799,6 +2266,7 @@ class SyntheticDatasetGenerator:
                     page_lines=sample_full_page_spec(random.Random(base_seed + 800_000 + p_idx)),
                     page_width=canvas_size,
                     page_height=canvas_size,
+                    split="val",
                 )
             else:
                 pg = self.generate_full_image_sample(
@@ -1806,6 +2274,7 @@ class SyntheticDatasetGenerator:
                     canvas_width=canvas_size,
                     canvas_height=canvas_size,
                     forced_kind=page_kinds[p_idx % len(page_kinds)],
+                    split="val",
                 )
                 pg["chars"] = [
                     {"char": t["char"], "modality": t["modality"], "center_norm": t["center_norm"]}
@@ -1819,6 +2288,8 @@ class SyntheticDatasetGenerator:
             gt_payload = {
                 "page_id": pid,
                 "kind": pg["kind"],
+                "render_backend": pg.get("render_backend"),
+                "blender_mode": pg.get("blender_mode"),
                 "image": img_rel,
                 "width": pg["width"],
                 "height": pg["height"],
@@ -1833,11 +2304,17 @@ class SyntheticDatasetGenerator:
 
         total_train_tokens = sum(len(r["modalities"]) for r in train_recs)
         total_symbols = sum(sum(1 for m in r["modalities"] if m == "symbol") for r in train_recs)
+        backend_counts: dict[str, int] = {}
+        for r in train_recs:
+            b = str(r.get("render_backend", "unknown"))
+            backend_counts[b] = backend_counts.get(b, 0) + 1
         summary = {
-            "version": "V6-Universal-1024-MultiAspect-42kK12",
+            "version": "V7-RealPhoto-Blender3D-MultiRes",
             "num_train": len(train_recs),
             "total_train_ink_tokens": total_train_tokens,
             "total_train_symbol_tokens": total_symbols,
+            "train_render_backends": backend_counts,
+            "blender_photo_ratio": self.blender_photo_ratio,
             "num_val": len(val_recs),
             "num_pages": len(page_recs),
             "canvas_width": canvas_size,
@@ -1856,21 +2333,25 @@ class SyntheticDatasetGenerator:
 def main() -> None:
     import argparse
 
-    parser = argparse.ArgumentParser(description="Build Img2Draw V6 Universal 1024px Multi-Aspect 42k-K12 dataset.")
-    parser.add_argument("--out-dir", type=str, default="img2draw/data_v6_universal")
+    parser = argparse.ArgumentParser(description="Build Img2Draw V7 Real-Photo-First + Blender 3D dataset.")
+    parser.add_argument("--out-dir", type=str, default="img2draw/data_v7_realphoto")
     parser.add_argument("--num-train", type=int, default=45000)
     parser.add_argument("--num-val", type=int, default=300)
     parser.add_argument("--num-pages", type=int, default=16)
     parser.add_argument("--canvas-size", type=int, default=1024)
     parser.add_argument("--pen3d-points", type=int, default=128)
     parser.add_argument("--workers", type=int, default=48)
-    parser.add_argument("--seed", type=int, default=6026)
+    parser.add_argument("--seed", type=int, default=7026)
+    parser.add_argument("--blender-ratio", type=float, default=0.78)
+    parser.add_argument("--dewarp-root", type=str, default=str(DEFAULT_DEWARP_ROOT))
     args = parser.parse_args()
 
     gen = SyntheticDatasetGenerator(
         roi_width=args.canvas_size,
         roi_height=args.canvas_size,
         pen3d_cfg=Pen3DConfig(num_points=args.pen3d_points),
+        blender_photo_ratio=args.blender_ratio,
+        dewarp_root=args.dewarp_root,
     )
     summary = gen.build_dataset_to_disk(
         args.out_dir,

@@ -343,6 +343,19 @@ MATH_2D_FRACTIONS: list[tuple[str, str, str, str]] = [
 ]
 
 
+def _sanitize_k12_line(s: str) -> str:
+    """Clean rare residual LaTeX substrings from cached K-12 stems (e.g. `≤slant` -> `≤`, `≤ft` -> ``)."""
+    if "slant" in s or "≤ft" in s or "array" in s or "right" in s:
+        s = (
+            s.replace("≤slant", "≤")
+            .replace("≥slant", "≥")
+            .replace("≤ft", "")
+            .replace("arrayl", "")
+            .replace("array", "")
+        )
+    return s.strip()
+
+
 def _load_k12_cache() -> dict[str, list[dict[str, list[str]]]]:
     global _K12_CACHE
     if _K12_CACHE is not None:
@@ -354,7 +367,19 @@ def _load_k12_cache() -> dict[str, list[dict[str, list[str]]]]:
     cache_p = IMG2DRAW_ROOT / "assets" / "k12_corpus_cache.json"
     if cache_p.is_file():
         try:
-            _K12_CACHE = json.loads(cache_p.read_text(encoding="utf-8"))
+            raw = json.loads(cache_p.read_text(encoding="utf-8"))
+            _K12_CACHE = {}
+            for subj, items in raw.items():
+                cleaned = []
+                for item in items:
+                    st = [_sanitize_k12_line(x) for x in item.get("stem", [])]
+                    st = [x for x in st if x]
+                    hw = [_sanitize_k12_line(x) for x in item.get("hw", [])]
+                    hw = [x for x in hw if x]
+                    if st:
+                        cleaned.append({"stem": st, "hw": hw})
+                if cleaned:
+                    _K12_CACHE[subj] = cleaned
             return _K12_CACHE
         except Exception:
             pass
