@@ -561,6 +561,7 @@ class Img2DrawModel(nn.Module):
 
         byte_buf: list[int] = []
         emitted_tok_hist: list[int] = []
+        raw_token_trace: list[dict[str, Any]] = []
         consec_nl = 0
         # Allow extra BPE byte steps for multi-byte CJK/math chars
         max_bpe_steps = int(max_tokens * 1.35)
@@ -569,6 +570,16 @@ class Img2DrawModel(nn.Module):
             if len(ink_chars) >= max_tokens:
                 break
             if next_tok == self.backbone.eos_token_id or next_tok == self.backbone.pad_token_id:
+                raw_token_trace.append({
+                    "step": _step,
+                    "token_id": int(next_tok),
+                    "piece": self.backbone.decode_token_id(next_tok) or "<eos>",
+                    "char": "",
+                    "kind": "eos",
+                    "gate": 0.0,
+                    "modality": "",
+                    "char_index": -1,
+                })
                 break
 
             tok_tensor = torch.tensor([[next_tok]], dtype=torch.long, device=device)
@@ -588,28 +599,44 @@ class Img2DrawModel(nn.Module):
             cur_pos += 1
             emitted_tok_hist.append(next_tok)
 
+            raw_piece = self.backbone.decode_token_id(next_tok)
+            h_post = self.head_norm(step_out.last_hidden_state[:, -1, :].float())  # (1, D)
+            gate = float(torch.sigmoid(self.gate_head(h_post)).item())
+
             # Reconstruct complete UTF-8 character or atomic special token cleanly (ZERO ``!)
             is_complete = False
             ch_str = ""
             if self.backbone.is_special_token_id(next_tok):
                 byte_buf.clear()
-                ch_str = self.backbone.decode_token_id(next_tok)
+                ch_str = raw_piece
                 is_complete = True
             else:
                 byte_buf.append(next_tok)
                 decoded = self.backbone.decode_token_ids(byte_buf)
                 if decoded in ("<|im_end|>", "<|endoftext|>"):
+                    raw_token_trace.append({
+                        "step": _step,
+                        "token_id": int(next_tok),
+                        "piece": raw_piece,
+                        "char": "",
+                        "kind": "eos",
+                        "gate": round(gate, 3),
+                        "modality": "",
+                        "char_index": -1,
+                    })
                     break
                 if ("\ufffd" not in decoded) or (len(byte_buf) >= 4):
                     ch_str = decoded
                     byte_buf.clear()
                     is_complete = True
 
-            if is_complete and ch_str:
-                h_post = self.head_norm(step_out.last_hidden_state[:, -1, :].float())  # (1, D)
-                gate = float(torch.sigmoid(self.gate_head(h_post)).item())
+            tok_kind = "byte_prefix"
+            tok_mod = ""
+            tok_cidx = -1
 
+            if is_complete and ch_str:
                 if "\n" in ch_str and not ch_str.strip():
+                    tok_kind = "newline"
                     if consec_nl < 1:
                         raw_tokens_text.append("\n")
                         cur_line_idx += 1
@@ -621,6 +648,9 @@ class Img2DrawModel(nn.Module):
                     )  # (1, 2)
                     mod_prob = F.softmax(self.modality_head(h_post), dim=-1)
                     mod_id = int(mod_prob.argmax(dim=-1).item())
+                    tok_kind = "ink"
+                    tok_mod = ID_TO_MODALITY.get(mod_id, "handwritten")
+                    tok_cidx = len(ink_chars)
 
                     raw_tokens_text.append(ch_str)
                     ink_chars.append(ch_str)
@@ -631,8 +661,20 @@ class Img2DrawModel(nn.Module):
                     ink_line_indices.append(cur_line_idx)
                     prev_cursor = cursor
                 else:
+                    tok_kind = "non_ink"
                     if ch_str.isspace():
                         raw_tokens_text.append(ch_str)
+
+            raw_token_trace.append({
+                "step": _step,
+                "token_id": int(next_tok),
+                "piece": raw_piece,
+                "char": ch_str if is_complete else "",
+                "kind": tok_kind,
+                "gate": round(gate, 3),
+                "modality": tok_mod,
+                "char_index": tok_cidx,
+            })
 
             # Anti-loop hygiene: break cleanly if an identical 6-token phrase cycles 3x in a row
             if len(emitted_tok_hist) >= 18:
@@ -720,6 +762,9 @@ class Img2DrawModel(nn.Module):
 
         return {
             "text": "".join(raw_tokens_text),
+            "raw_decoded": self.backbone.decode_token_ids(emitted_tok_hist) if emitted_tok_hist else "",
+            "raw_token_ids": [int(t) for t in emitted_tok_hist],
+            "raw_tokens": raw_token_trace,
             "width": W,
             "height": H,
             "chars": chars_result,

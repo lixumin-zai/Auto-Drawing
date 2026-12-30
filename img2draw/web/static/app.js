@@ -262,6 +262,47 @@ function applyPredictionResult(data) {
     $("gtTextRow").style.display = "none";
   }
 
+  // Populate Raw VLM Token Inspector (step-by-step BPE tokens + IDs + gate + hover highlight!)
+  const rawToks = data.raw_tokens || [];
+  const rawIds = data.raw_token_ids || [];
+  const netRes = data.net_resolution ? `${data.net_resolution[0]}×${data.net_resolution[1]}` : `${data.width}×${data.height}`;
+  $("tabBtnRawTok").textContent = `原始 Token (${rawIds.length})`;
+  $("rawTokMeta").textContent = `推理尺寸: ${netRes} · 原始 BPE 步数: ${rawToks.length} · 输出 IDs: ${rawIds.length} · 落笔字符: ${(data.chars || []).length}`;
+  $("rawDecodedBox").textContent = data.raw_decoded || data.full_text || "(空)";
+  $("rawIdsBox").textContent = JSON.stringify(rawIds);
+
+  const chipsWrap = $("rawTokenChips");
+  chipsWrap.innerHTML = "";
+  if (!rawToks.length) {
+    chipsWrap.innerHTML = '<span class="muted">暂无原始 Token 数据</span>';
+  } else {
+    rawToks.forEach((rt) => {
+      const chip = document.createElement("span");
+      let cls = "tok-chip ";
+      if (rt.kind === "ink") {
+        cls += rt.modality === "printed" ? "tok-printed" : (rt.modality === "symbol" ? "tok-sym" : "tok-hw");
+      } else if (rt.kind === "byte_prefix") {
+        cls += "tok-byte";
+      } else if (rt.kind === "eos") {
+        cls += "tok-eos";
+      } else {
+        cls += "tok-meta";
+      }
+      chip.className = cls;
+      const dispRaw = rt.kind === "newline" ? "\\n" : (rt.kind === "eos" ? "⟨EOS⟩" : (rt.piece || rt.char || ""));
+      const disp = dispRaw.replace(/\n/g, "\\n").replace(/\t/g, "\\t");
+      chip.innerHTML = `<span class="tok-txt"></span><span class="tok-id">#${rt.token_id}</span>`;
+      chip.querySelector(".tok-txt").textContent = disp || "·";
+      chip.title = `step=${rt.step} | id=${rt.token_id} | kind=${rt.kind} | gate=${rt.gate} | mod=${rt.modality || "-"} | char=${rt.char || "-"}`;
+      if (rt.char_index >= 0) {
+        chip.style.cursor = "pointer";
+        chip.addEventListener("mouseenter", () => { state.hoverCharIdx = rt.char_index; drawScene(); });
+        chip.addEventListener("mouseleave", () => { state.hoverCharIdx = -1; drawScene(); });
+      }
+      chipsWrap.appendChild(chip);
+    });
+  }
+
   // Populate per-character inspector table
   const tbody = $("charTableBody");
   tbody.innerHTML = "";
@@ -564,6 +605,32 @@ $("btnDownloadJson").addEventListener("click", () => {
 $("btnDownloadSvg").addEventListener("click", () => {
   if (!state.result || !state.result.svg) return;
   downloadBlob(state.result.svg, "trajectories_pred.svg", "image/svg+xml");
+});
+function copyTextSafe(txt, btnEl) {
+  const done = () => {
+    const old = btnEl.textContent;
+    btnEl.textContent = "已复制 ✓";
+    setTimeout(() => { btnEl.textContent = old; }, 1200);
+  };
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(txt).then(done).catch(() => {
+      const ta = document.createElement("textarea");
+      ta.value = txt; document.body.appendChild(ta); ta.select();
+      document.execCommand("copy"); document.body.removeChild(ta); done();
+    });
+  } else {
+    const ta = document.createElement("textarea");
+    ta.value = txt; document.body.appendChild(ta); ta.select();
+    document.execCommand("copy"); document.body.removeChild(ta); done();
+  }
+}
+$("btnCopyRawText").addEventListener("click", (e) => {
+  if (!state.result) return;
+  copyTextSafe(state.result.raw_decoded || state.result.full_text || "", e.currentTarget);
+});
+$("btnCopyRawIds").addEventListener("click", (e) => {
+  if (!state.result) return;
+  copyTextSafe(JSON.stringify(state.result.raw_token_ids || []), e.currentTarget);
 });
 
 init();

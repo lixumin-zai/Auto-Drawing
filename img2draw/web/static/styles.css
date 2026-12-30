@@ -234,3 +234,32 @@ input[type="range"] { accent-color: var(--accent); cursor: pointer; }
 .kv-v { color: #e2e8f0; font-weight: 600; text-align: right; word-break: break-all; }
 .chart-wrap { width: 100%; min-height: 170px; background: #0c1220; border-radius: 6px; padding: 8px; }
 .muted { color: var(--muted); font-size: 12px; }
+
+.card-head-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 6px; }
+.card-head-row h3 { margin-bottom: 0; }
+.raw-meta { font-size: 11px; color: var(--muted); margin-bottom: 5px; font-variant-numeric: tabular-nums; }
+.raw-pre {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px; line-height: 1.45;
+  white-space: pre-wrap; word-break: break-all; color: #e2e8f0; background: #0c1220;
+  border: 1px solid rgba(36, 48, 73, 0.7); border-radius: 6px; padding: 7px 8px;
+  max-height: 130px; overflow-y: auto;
+}
+.raw-ids { max-height: 88px; font-size: 10.5px; color: #94a3b8; }
+.raw-chips-card { flex: 1; display: flex; flex-direction: column; min-height: 170px; }
+.raw-token-chips {
+  flex: 1; overflow-y: auto; display: flex; flex-wrap: wrap; align-content: flex-start; gap: 4px;
+  background: #0c1220; border: 1px solid rgba(36, 48, 73, 0.7); border-radius: 6px; padding: 6px;
+}
+.tok-chip {
+  display: inline-flex; align-items: baseline; gap: 3px; padding: 2px 5px; border-radius: 4px;
+  font-size: 11.5px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  border: 1px solid transparent; transition: transform 0.1s;
+}
+.tok-chip:hover { transform: translateY(-1px); border-color: #facc15; }
+.tok-id { font-size: 9px; opacity: 0.65; }
+.tok-printed { background: rgba(14, 165, 233, 0.16); color: #7dd3fc; border-color: rgba(14, 165, 233, 0.35); }
+.tok-hw { background: rgba(249, 115, 22, 0.16); color: #fdba74; border-color: rgba(249, 115, 22, 0.35); }
+.tok-sym { background: rgba(16, 185, 129, 0.2); color: #6ee7b7; border-color: rgba(16, 185, 129, 0.45); }
+.tok-byte { background: rgba(168, 85, 247, 0.18); color: #d8b4fe; border-color: rgba(168, 85, 247, 0.4); }
+.tok-meta { background: rgba(100, 116, 139, 0.2); color: #cbd5e1; border-color: rgba(100, 116, 139, 0.35); }
+.tok-eos { background: rgba(239, 68, 68, 0.18); color: #fca5a5; border-color: rgba(239, 68, 68, 0.4); }

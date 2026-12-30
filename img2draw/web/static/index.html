@@ -134,8 +134,9 @@
     <!-- Right Inspector: Live Metrics, Per-Char Table & Training Curves -->
     <aside class="panel right-panel">
       <div class="tabs-right">
-        <button class="tab-right active" data-rtab="inspect">推理结果分析</button>
-        <button class="tab-right" data-rtab="training">训练与评测曲线</button>
+        <button class="tab-right active" data-rtab="inspect">推理分析</button>
+        <button class="tab-right" data-rtab="rawtok" id="tabBtnRawTok">原始 Token</button>
+        <button class="tab-right" data-rtab="training">训练曲线</button>
       </div>
 
       <div id="rtab-inspect" class="rtab-pane active">
@@ -176,6 +177,32 @@
               <tbody id="charTableBody"></tbody>
             </table>
           </div>
+        </div>
+      </div>
+
+      <div id="rtab-rawtok" class="rtab-pane">
+        <div class="card compact">
+          <div class="card-head-row">
+            <h3>VLM 原始解码输出 (未过滤)</h3>
+            <button class="btn btn-ghost btn-xs" id="btnCopyRawText">复制文本</button>
+          </div>
+          <div class="raw-meta" id="rawTokMeta">等待推理...</div>
+          <pre class="raw-pre" id="rawDecodedBox">—</pre>
+        </div>
+
+        <div class="card compact raw-chips-card">
+          <div class="card-head-row">
+            <h3>逐 Step 原始 BPE Token 流（悬停高亮轨迹）</h3>
+            <button class="btn btn-ghost btn-xs" id="btnCopyRawIds">复制 IDs</button>
+          </div>
+          <div class="raw-token-chips" id="rawTokenChips">
+            <span class="muted">等待推理...</span>
+          </div>
+        </div>
+
+        <div class="card compact">
+          <h3>原始 Token IDs</h3>
+          <pre class="raw-pre raw-ids" id="rawIdsBox">[]</pre>
         </div>
       </div>
 
